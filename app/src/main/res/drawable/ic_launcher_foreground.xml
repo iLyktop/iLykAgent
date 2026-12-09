@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Terminal / Agent Window -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M28,32 C28,28.7 30.7,26 34,26 L74,26 C77.3,26 80,28.7 80,32 L80,76 C80,79.3 77.3,82 74,82 L34,82 C30.7,82 28,79.3 28,76 Z" />
+    <path
+        android:fillColor="#231E21"
+        android:pathData="M32,37 L76,37 L76,74 C76,76.2 74.2,78 72,78 L36,78 C33.8,78 32,76.2 32,74 Z" />
+    <!-- Top window dots -->
+    <path
+        android:fillColor="#E06C75"
+        android:pathData="M36,31.5 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#E5C07B"
+        android:pathData="M43,31.5 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#98C379"
+        android:pathData="M50,31.5 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <!-- Prompt >_ -->
+    <path
+        android:strokeColor="#F4A8B0"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M40,49 L50,57 L40,65" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M55,65 L68,65" />
+</vector>
