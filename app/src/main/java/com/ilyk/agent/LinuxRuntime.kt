@@ -81,28 +81,14 @@ class LinuxRuntime(private val context: Context) {
         if (isAlpineReady()) return Pair(true, "Alpine Linux 3.21 已就绪")
         val log = StringBuilder()
         try {
-            if (!busyboxBin.exists()) {
-                return Pair(false, "未找到内置 BusyBox (${busyboxBin.absolutePath})")
-            }
             rootfsDir.mkdirs()
-            val tarFile = File(linuxDir, "alpine-minirootfs-aarch64.tar")
             log.append("正在释放并解压内置 Alpine Linux 3.21 rootfs...\n")
-            context.assets.open("linux/alpine-minirootfs-aarch64.tgz").use { rawIn ->
+            val stats = context.assets.open("linux/alpine-minirootfs-aarch64.tgz").use { rawIn ->
                 java.util.zip.GZIPInputStream(rawIn).use { gzIn ->
-                    tarFile.outputStream().use { out -> gzIn.copyTo(out) }
+                    extractTarStream(gzIn, rootfsDir)
                 }
             }
-            log.append("正在展开 Alpine 文件系统 (tar -xf)...\n")
-            val execBin = if (busyboxLink.exists()) busyboxLink.absolutePath else busyboxBin.absolutePath
-            val pb = ProcessBuilder(
-                execBin, "tar", "-xf", tarFile.absolutePath, "-C", rootfsDir.absolutePath
-            )
-            pb.environment()["PATH"] = "${linuxBinDir.absolutePath}:/system/bin:/system/xbin"
-            pb.redirectErrorStream(true)
-            val proc = pb.start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            if (out.isNotBlank()) log.append(out).append("\n")
+            log.append("解压完成：${stats.dirs} 个目录，${stats.files} 个文件，${stats.symlinks} 个符号链接\n")
 
             // Create essential mount points & system config files
             listOf("dev", "proc", "sys", "tmp", "workspace", "root", "etc/apk").forEach {
@@ -117,17 +103,172 @@ class LinuxRuntime(private val context: Context) {
                     "export HOME=/root\nexport LANG=C.UTF-8\nexport TERM=xterm-256color\n"
             )
             applyMirror(currentMirror)
-            tarFile.delete()
+
+            // Clean up legacy temp tar if left over from older versions
+            val legacyTar = File(linuxDir, "alpine-minirootfs-aarch64.tar")
+            if (legacyTar.exists()) legacyTar.delete()
 
             if (File(rootfsDir, "bin/busybox").exists()) {
                 readyMarker.writeText("alpine-3.21\n")
-                log.append("Alpine Linux 初始化完成！(exit=$code)\n")
+                log.append("Alpine Linux 初始化完成！\n")
                 return Pair(true, log.toString())
             }
-            return Pair(false, "解压失败 (exit=$code): $log")
+            return Pair(false, "解压未生成 /bin/busybox：$log")
         } catch (e: Exception) {
             return Pair(false, "初始化异常: ${e.message}\n$log")
         }
+    }
+
+    private data class ExtractStats(val dirs: Int, val files: Int, val symlinks: Int)
+
+    private fun readFully(input: java.io.InputStream, buffer: ByteArray, length: Int = buffer.size): Int {
+        var total = 0
+        while (total < length) {
+            val n = input.read(buffer, total, length - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun skipFully(input: java.io.InputStream, count: Long) {
+        var remaining = count
+        val scratch = ByteArray(4096)
+        while (remaining > 0) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val n = input.read(scratch, 0, toRead)
+            if (n < 0) break
+            remaining -= n
+        }
+    }
+
+    private fun parseTarString(buf: ByteArray, offset: Int, length: Int): String {
+        var end = offset
+        val max = offset + length
+        while (end < max && buf[end] != 0.toByte()) end++
+        return String(buf, offset, end - offset, Charsets.UTF_8)
+    }
+
+    private fun parseTarOctal(buf: ByteArray, offset: Int, length: Int): Long {
+        val raw = parseTarString(buf, offset, length).trim()
+        if (raw.isEmpty()) return 0L
+        return try {
+            raw.toLong(8)
+        } catch (_: NumberFormatException) {
+            0L
+        }
+    }
+
+    private fun extractTarStream(input: java.io.InputStream, destDir: File): ExtractStats {
+        val header = ByteArray(512)
+        val copyBuf = ByteArray(16 * 1024)
+        val destCanonical = destDir.canonicalPath
+        var pendingLongName: String? = null
+        var pendingLongLink: String? = null
+        var dirs = 0
+        var files = 0
+        var symlinks = 0
+
+        while (true) {
+            val read = readFully(input, header, 512)
+            if (read < 512) break
+            if (header.all { it == 0.toByte() }) break
+
+            val rawName = parseTarString(header, 0, 100)
+            val mode = parseTarOctal(header, 100, 8).toInt()
+            val size = parseTarOctal(header, 124, 12)
+            val typeFlag = header[156].toInt().toChar()
+            val rawLinkName = parseTarString(header, 157, 100)
+            val magic = parseTarString(header, 257, 6)
+            val prefix = if (magic.startsWith("ustar")) parseTarString(header, 345, 155) else ""
+
+            val padding = ((512L - (size % 512L)) % 512L)
+
+            if (typeFlag == 'L' || typeFlag == 'K') {
+                val data = ByteArray(size.toInt())
+                readFully(input, data, data.size)
+                skipFully(input, padding)
+                val value = String(data, Charsets.UTF_8).trimEnd('\u0000')
+                if (typeFlag == 'L') pendingLongName = value else pendingLongLink = value
+                continue
+            }
+
+            if (typeFlag == 'x' || typeFlag == 'g') {
+                skipFully(input, size + padding)
+                continue
+            }
+
+            val fullName = pendingLongName ?: if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
+            val linkName = pendingLongLink ?: rawLinkName
+            pendingLongName = null
+            pendingLongLink = null
+
+            val cleanName = fullName.removePrefix("./").removePrefix("/")
+            if (cleanName.isEmpty() || cleanName == ".") {
+                skipFully(input, size + padding)
+                continue
+            }
+
+            val outFile = File(destDir, cleanName)
+            val outPath = outFile.canonicalPath
+            if (outPath != destCanonical && !outPath.startsWith("$destCanonical${File.separator}")) {
+                skipFully(input, size + padding)
+                continue
+            }
+
+            when (typeFlag) {
+                '5' -> {
+                    outFile.mkdirs()
+                    skipFully(input, size + padding)
+                    dirs++
+                }
+                '0', '\u0000' -> {
+                    outFile.parentFile?.mkdirs()
+                    if (outFile.exists()) outFile.delete()
+                    outFile.outputStream().use { out ->
+                        var remaining = size
+                        while (remaining > 0) {
+                            val toRead = minOf(remaining, copyBuf.size.toLong()).toInt()
+                            val n = input.read(copyBuf, 0, toRead)
+                            if (n < 0) break
+                            out.write(copyBuf, 0, n)
+                            remaining -= n
+                        }
+                    }
+                    skipFully(input, padding)
+                    try {
+                        Os.chmod(outFile.absolutePath, mode and 0b111_111_111)
+                    } catch (_: Exception) {
+                        if ((mode and 0b001_000_000) != 0) outFile.setExecutable(true, false)
+                    }
+                    files++
+                }
+                '2' -> {
+                    outFile.parentFile?.mkdirs()
+                    try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
+                    Os.symlink(linkName, outFile.absolutePath)
+                    skipFully(input, size + padding)
+                    symlinks++
+                }
+                '1' -> {
+                    val targetClean = linkName.removePrefix("./").removePrefix("/")
+                    val targetFile = File(destDir, targetClean)
+                    outFile.parentFile?.mkdirs()
+                    try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
+                    try {
+                        Os.link(targetFile.absolutePath, outFile.absolutePath)
+                    } catch (_: Exception) {
+                        if (targetFile.exists()) targetFile.copyTo(outFile, overwrite = true)
+                    }
+                    skipFully(input, size + padding)
+                    files++
+                }
+                else -> {
+                    skipFully(input, size + padding)
+                }
+            }
+        }
+        return ExtractStats(dirs, files, symlinks)
     }
 
     fun applyMirror(mirror: String) {
