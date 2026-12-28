@@ -13,8 +13,8 @@ android {
         // targetSdk 28 follows Termux convention so Linux binaries inside app filesDir
         // execute cleanly on Android 10-16 without W^X EACCES restrictions.
         targetSdk = 28
-        versionCode = 9
-        versionName = "2.1.1"
+        versionCode = 10
+        versionName = "2.1.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
