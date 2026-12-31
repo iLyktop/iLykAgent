@@ -1,0 +1,41 @@
+name: iLykAgent
+options:
+  bundleIdPrefix: top.ilyk
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_NAME: "iLykAgent"
+
+targets:
+  iLykAgent:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: iLykAgent/Sources
+      - path: iLykAgent/Assets.xcassets
+    info:
+      path: iLykAgent/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: top.ilyk.iLykAgent
+        INFOPLIST_FILE: iLykAgent/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+        OTHER_LDFLAGS:
+          - "-lsqlite3"
+    dependencies:
+      - sdk: JavaScriptCore.framework
+      - sdk: WebKit.framework
+      - sdk: PhotosUI.framework

@@ -1,0 +1,496 @@
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+
+struct ChatView: View {
+    @ObservedObject var vm: AgentViewModel
+    @Environment(\.ilykPalette) private var palette
+
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var showFileImporter = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+
+            if let err = vm.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(palette.danger)
+                        .font(.system(size: 12))
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.danger)
+                        .lineLimit(2)
+                    Spacer()
+                    Button { vm.errorMessage = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.textMuted)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(palette.danger.opacity(0.08))
+            }
+
+            // Messages or Welcome
+            if let conv = vm.activeConversation, !conv.messages.isEmpty {
+                messagesScroll(conv: conv)
+            } else {
+                welcomeView
+            }
+
+            if let status = vm.statusBanner {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.75)
+                    Text(status)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.textSecondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(palette.surfaceVariant.opacity(0.7))
+            }
+
+            inputBar
+        }
+        .background(palette.bg)
+        .onChange(of: selectedPhotos) { items in
+            Task {
+                for item in items {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run {
+                            vm.addImageAttachment(data: data, name: "photo_\(Int(Date().timeIntervalSince1970)).jpg")
+                        }
+                    }
+                }
+                await MainActor.run { selectedPhotos.removeAll() }
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.data, .text, .sourceCode, .json, .image],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result {
+                for url in urls { vm.addFileAttachment(url: url) }
+            }
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { vm.showSidebar.toggle() }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundColor(palette.textPrimary)
+                    .padding(6)
+            }
+
+            Menu {
+                if vm.availableModels.isEmpty {
+                    Button("前往模型管理添加...") { vm.activeSheet = .models }
+                } else {
+                    ForEach(Array(vm.availableModels.enumerated()), id: \.offset) { _, item in
+                        let isSel = vm.config.selectedModel?.providerId == item.provider.id && vm.config.selectedModel?.model == item.model
+                        Button {
+                            vm.config.selectedModel = ModelSelection(providerId: item.provider.id, model: item.model)
+                            vm.saveConfig()
+                        } label: {
+                            HStack {
+                                Text("\(item.model) (\(item.provider.name))")
+                                if isSel { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("管理模型与 API Key...") { vm.activeSheet = .models }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(vm.selectedModelDisplayName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textMuted)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.surfaceVariant)
+                .clipShape(Capsule())
+            }
+
+            Spacer()
+
+            Button { vm.activeSheet = .environment } label: {
+                Image(systemName: "bolt.shield")
+                    .font(.system(size: 16))
+                    .foregroundColor(palette.textSecondary)
+                    .padding(6)
+            }
+            Button { vm.activeSheet = .browser } label: {
+                Image(systemName: "globe")
+                    .font(.system(size: 16))
+                    .foregroundColor(palette.textSecondary)
+                    .padding(6)
+            }
+            Button { vm.createNewConversation() } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16))
+                    .foregroundColor(palette.accent)
+                    .padding(6)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.surface)
+        .overlay(Divider().background(palette.border), alignment: .bottom)
+    }
+
+    private func messagesScroll(conv: Conversation) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !conv.planSteps.isEmpty {
+                        planCard(steps: conv.planSteps)
+                    }
+                    ForEach(conv.messages.filter { $0.role != "tool" }) { msg in
+                        MessageRowView(message: msg)
+                            .id(msg.id)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            }
+            .onChange(of: conv.messages.last?.content) { _ in
+                if let lastId = conv.messages.last(where: { $0.role != "tool" })?.id {
+                    proxy.scrollTo(lastId, anchor: .bottom)
+                }
+            }
+            .onChange(of: conv.messages.count) { _ in
+                if let lastId = conv.messages.last(where: { $0.role != "tool" })?.id {
+                    withAnimation { proxy.scrollTo(lastId, anchor: .bottom) }
+                }
+            }
+        }
+    }
+
+    private func planCard(steps: [PlanStep]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "checklist")
+                    .foregroundColor(palette.accent)
+                Text("任务计划")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.textPrimary)
+            }
+            ForEach(steps) { s in
+                HStack(spacing: 6) {
+                    Image(systemName: s.status == "done" ? "checkmark.circle.fill" : (s.status == "in_progress" ? "circle.dotted" : "circle"))
+                        .font(.system(size: 12))
+                        .foregroundColor(s.status == "done" ? palette.ok : palette.textMuted)
+                    Text(s.title)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.textSecondary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surface)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var welcomeView: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(LinearGradient(colors: [Color(hex: 0xC85B64), Color(hex: 0x8B323A)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 68, height: 68)
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(.white)
+                }
+                .padding(.top, 36)
+
+                Text("iLykAgent Studio")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(palette.textPrimary)
+                Text("iOS 原生本地 AI Agent · \(vm.activeProject.name)")
+                    .font(.system(size: 13))
+                    .foregroundColor(palette.textMuted)
+
+                VStack(spacing: 10) {
+                    suggestionChip("介绍你的内置工具与工作区环境")
+                    suggestionChip("用 JavaScript 生成 20 条测试 JSON 数据并保存到工作区")
+                    suggestionChip("在 SQLite 中建一张待办表，插入示例数据并查询")
+                    suggestionChip("打开浏览器访问 www.iLyk.top 并总结内容")
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+
+                HStack(spacing: 10) {
+                    Button { vm.activeSheet = .models } label: {
+                        Label("配置模型 API", systemImage: "cpu")
+                            .font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(palette.accent)
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                    }
+                    Button { vm.activeSheet = .environment } label: {
+                        Label("查看本地环境", systemImage: "bolt.shield")
+                            .font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(palette.surfaceVariant)
+                            .foregroundColor(palette.textPrimary)
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func suggestionChip(_ text: String) -> some View {
+        Button {
+            vm.draftInput = text
+        } label: {
+            HStack {
+                Text(text)
+                    .font(.system(size: 13))
+                    .foregroundColor(palette.textSecondary)
+                    .multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: "arrow.up.left")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.textMuted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(palette.surface)
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private var inputBar: some View {
+        VStack(spacing: 6) {
+            if !vm.pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(vm.pendingAttachments) { att in
+                            HStack(spacing: 6) {
+                                Image(systemName: att.kind == "image" ? "photo" : "doc.text")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(palette.accent)
+                                Text(att.name)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(palette.textPrimary)
+                                    .lineLimit(1)
+                                Button {
+                                    vm.removePendingAttachment(att.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(palette.textMuted)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(palette.surfaceVariant)
+                            .clipShape(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                PhotosPicker(selection: $selectedPhotos, maxSelectionCount: 4, matching: .images) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 18))
+                        .foregroundColor(palette.textSecondary)
+                        .padding(8)
+                }
+
+                Button { showFileImporter = true } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 18))
+                        .foregroundColor(palette.textSecondary)
+                        .padding(8)
+                }
+
+                TextField("给 iLykAgent 发消息...", text: $vm.draftInput, axis: .vertical)
+                    .font(.system(size: 15))
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(palette.surfaceVariant)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+
+                if vm.isRunning {
+                    Button { vm.stopGeneration() } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(palette.danger)
+                    }
+                } else {
+                    Button { vm.sendMessage() } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(vm.draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && vm.pendingAttachments.isEmpty ? palette.textMuted.opacity(0.45) : palette.accent)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
+        .padding(.top, 8)
+        .background(palette.surface)
+        .overlay(Divider().background(palette.border), alignment: .top)
+    }
+}
+
+struct MessageRowView: View {
+    let message: ChatMessage
+    @State private var showThinking = false
+    @Environment(\.ilykPalette) private var palette
+
+    var body: some View {
+        if message.role == "user" {
+            HStack {
+                Spacer(minLength: 42)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.attachments.isEmpty {
+                        ForEach(message.attachments) { att in
+                            if att.kind == "image", let url = att.dataUrl {
+                                ChatImageView(alt: att.name, urlString: url)
+                            } else {
+                                Label(att.name, systemImage: "doc.text")
+                                    .font(.caption)
+                                    .foregroundColor(palette.textSecondary)
+                            }
+                        }
+                    }
+                    if !message.content.isEmpty {
+                        Text(message.content)
+                            .font(.system(size: 15))
+                            .foregroundColor(palette.textPrimary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .background(palette.userBubble)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if let think = message.thinking, !think.isEmpty {
+                    DisclosureGroup(isExpanded: $showThinking) {
+                        Text(think)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(palette.textSecondary)
+                            .textSelection(.enabled)
+                            .padding(.top, 4)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "brain.head.profile")
+                                .font(.system(size: 12))
+                                .foregroundColor(palette.accent)
+                            Text("思考过程 (\(think.count) 字)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(palette.textSecondary)
+                        }
+                    }
+                    .padding(10)
+                    .background(palette.thinkBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                if !message.content.isEmpty {
+                    MarkdownView(text: message.content)
+                }
+
+                if !message.toolCalls.isEmpty {
+                    ForEach(message.toolCalls) { tc in
+                        ToolCallCardView(record: tc)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.assistantBubble)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+    }
+}
+
+struct ToolCallCardView: View {
+    let record: ToolCallRecord
+    @State private var expanded = false
+    @Environment(\.ilykPalette) private var palette
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("参数:")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(palette.textMuted)
+                Text(record.argumentsJson)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(palette.textSecondary)
+                    .textSelection(.enabled)
+
+                if let res = record.result {
+                    Text("输出:")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textMuted)
+                        .padding(.top, 2)
+                    Text(res.count > 2000 ? String(res.prefix(2000)) + "\n...(已截断)" : res)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(record.isError ? palette.danger : palette.textPrimary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 6) {
+                if record.isRunning {
+                    ProgressView().scaleEffect(0.65)
+                } else {
+                    Image(systemName: record.isError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(record.isError ? palette.danger : palette.ok)
+                }
+                Text(record.name)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(palette.textPrimary)
+                Spacer()
+                if let ms = record.durationMs {
+                    Text("\(ms)ms")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.textMuted)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(palette.surfaceVariant)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}

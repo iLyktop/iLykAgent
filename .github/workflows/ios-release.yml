@@ -1,0 +1,97 @@
+name: Build & Release iOS IPA
+
+on:
+  push:
+    tags:
+      - 'ios-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload IPA to (e.g. ios-v1.0.0; leave empty to use ios-v1.0.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(grep -E 'MARKETING_VERSION:' ios/project.yml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="ios-v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=iLykAgent-${TAG}-unsigned.ipa" >> "$GITHUB_OUTPUT"
+          echo "Target iOS release tag: ${TAG}"
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Release app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project iLykAgent.xcodeproj \
+            -scheme iLykAgent \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          rm -rf ipa_tmp && mkdir -p ipa_tmp/Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/iLykAgent.app ipa_tmp/Payload/
+          cd ipa_tmp && zip -r "../${{ steps.meta.outputs.ipa_name }}" Payload
+          cd .. && ls -lh "${{ steps.meta.outputs.ipa_name }}"
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.ipa_name }}
+          path: ${{ steps.meta.outputs.ipa_name }}
+
+      - name: Upload IPA to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "iLykAgent iOS ${{ steps.meta.outputs.tag }}"
+          body: |
+            ## iLykAgent iOS 首个云端构建体验版
+            - 纯原生 SwiftUI + iOS 16+，GitHub Actions `macos-latest` 云端自动编译
+            - 支持 **Anthropic / OpenAI 兼容 API** 流式对话、思考过程折叠、无限步数
+            - 内置 **JavaScriptCore** 引擎（可读写工作区文件）、**SQLite3**、**WKWebView 可接管浏览器**、网页搜索/抓取、AI 绘图与图片直显
+            - 支持 **Files 文件共享** 与 **兼容安卓版的 JSON 配置一键导出/导入**
+            - 可选配置远程 Linux 桥接节点执行 `python3 / node / git` 等命令
+
+            ## 安装说明（未签名 IPA）
+            - 本包为未签名 `.ipa`，请使用 **SideStore / AltStore / Sideloadly / TrollStore** 签名安装到 iPhone。
+          files: ${{ steps.meta.outputs.ipa_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
