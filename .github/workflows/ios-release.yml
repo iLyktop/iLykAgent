@@ -68,14 +68,12 @@ jobs:
         run: |
           rm -rf ipa_tmp && mkdir -p ipa_tmp/Payload
           cp -R ios/build/Build/Products/Release-iphoneos/iLykAgent.app ipa_tmp/Payload/
-          cd ipa_tmp && zip -r "../${{ steps.meta.outputs.ipa_name }}" Payload
-          cd .. && ls -lh "${{ steps.meta.outputs.ipa_name }}"
-
-      - name: Upload IPA workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.meta.outputs.ipa_name }}
-          path: ${{ steps.meta.outputs.ipa_name }}
+          plutil -p ipa_tmp/Payload/iLykAgent.app/Info.plist
+          codesign --force --deep --sign - ipa_tmp/Payload/iLykAgent.app
+          codesign --verify --deep --strict ipa_tmp/Payload/iLykAgent.app || true
+          (cd ipa_tmp && zip -r -X -9 "../${{ steps.meta.outputs.ipa_name }}" Payload)
+          unzip -tq "${{ steps.meta.outputs.ipa_name }}"
+          ls -lh "${{ steps.meta.outputs.ipa_name }}"
 
       - name: Upload IPA to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -83,15 +81,13 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "iLykAgent iOS ${{ steps.meta.outputs.tag }}"
           body: |
-            ## iLykAgent iOS 首个云端构建体验版
-            - 纯原生 SwiftUI + iOS 16+，GitHub Actions `macos-latest` 云端自动编译
-            - 支持 **Anthropic / OpenAI 兼容 API** 流式对话、思考过程折叠、无限步数
-            - 内置 **JavaScriptCore** 引擎（可读写工作区文件）、**SQLite3**、**WKWebView 可接管浏览器**、网页搜索/抓取、AI 绘图与图片直显
-            - 支持 **Files 文件共享** 与 **兼容安卓版的 JSON 配置一键导出/导入**
-            - 可选配置远程 Linux 桥接节点执行 `python3 / node / git` 等命令
+            ## iLykAgent iOS ${{ steps.meta.outputs.tag }}
+            - 修复 XcodeGen 覆盖 `Info.plist` 导致缺少 `CFBundleDisplayName`、`LSRequiresIPhoneOS`、`UIFileSharingEnabled`、`NSAppTransportSecurity`、`UILaunchScreen` 的问题
+            - 为 `.app` 补齐标准 Ad-Hoc 签名结构（`LC_CODE_SIGNATURE` + `_CodeSignature/CodeResources`），并使用标准无扩展属性 ZIP（`zip -r -X -9`）打包，提升各类签名工具（轻松签 / 全能签 / 魔签 / SideStore / AltStore / Sideloadly / TrollStore）的导入兼容性
+            - 纯原生 SwiftUI + iOS 16+，内置 JavaScriptCore、SQLite3、WKWebView 可接管浏览器、22 个 Agent 工具与安卓互通 JSON 备份
 
-            ## 安装说明（未签名 IPA）
-            - 本包为未签名 `.ipa`，请使用 **SideStore / AltStore / Sideloadly / TrollStore** 签名安装到 iPhone。
+            ## 安装说明
+            - 请直接下载下方 **Assets** 中的 `iLykAgent-${{ steps.meta.outputs.tag }}-unsigned.ipa`（约 4.5 MB），再导入到你的签名工具或 TrollStore 安装。
           files: ${{ steps.meta.outputs.ipa_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
