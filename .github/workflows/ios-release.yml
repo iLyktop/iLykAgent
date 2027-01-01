@@ -10,13 +10,22 @@ on:
         description: 'Release tag to upload IPA to (e.g. ios-v1.1.0; leave empty to read MARKETING_VERSION)'
         required: false
         type: string
+      runner:
+        description: 'GitHub macOS runner label'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: write
 
 jobs:
   build-ios:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
