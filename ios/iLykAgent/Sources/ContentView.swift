@@ -32,6 +32,8 @@ struct ContentView: View {
                 switch sheet {
                 case .models:
                     ModelsManagerView(vm: vm)
+                case .localModels:
+                    LocalModelView(vm: vm)
                 case .settings:
                     MoreSettingsView(vm: vm)
                 case .workspace:

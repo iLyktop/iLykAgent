@@ -7,6 +7,7 @@ final class StorageManager {
     let documentsURL: URL
     let appDataURL: URL
     let projectsRootURL: URL
+    let modelsRootURL: URL
     let generatedImagesURL: URL
 
     private let configFile: URL
@@ -25,10 +26,12 @@ final class StorageManager {
         documentsURL = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         appDataURL = documentsURL.appendingPathComponent(".ilyk_data", isDirectory: true)
         projectsRootURL = documentsURL.appendingPathComponent("projects", isDirectory: true)
+        modelsRootURL = documentsURL.appendingPathComponent("models", isDirectory: true)
         generatedImagesURL = appDataURL.appendingPathComponent("generated_images", isDirectory: true)
 
         try? fm.createDirectory(at: appDataURL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: projectsRootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: generatedImagesURL, withIntermediateDirectories: true)
 
         configFile = appDataURL.appendingPathComponent("config.json")
@@ -38,6 +41,59 @@ final class StorageManager {
 
         let defaultDir = projectsRootURL.appendingPathComponent("default", isDirectory: true)
         try? fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Local GGUF Models
+    func listLocalModels() -> [LocalModelFile] {
+        var found: [LocalModelFile] = []
+        let scanDirs = [modelsRootURL, documentsURL]
+        var seen = Set<String>()
+        for dir in scanDirs {
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            for url in items {
+                let name = url.lastPathComponent
+                guard name.lowercased().hasSuffix(".gguf") else { continue }
+                guard !seen.contains(name) else { continue }
+                seen.insert(name)
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                if vals?.isDirectory == true { continue }
+                let size = Int64(vals?.fileSize ?? 0)
+                found.append(LocalModelFile(fileName: name, url: url, sizeBytes: size))
+            }
+        }
+        return found.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
+    }
+
+    func localModelURL(for fileName: String) -> URL? {
+        let inModels = modelsRootURL.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: inModels.path) { return inModels }
+        let inDocs = documentsURL.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: inDocs.path) { return inDocs }
+        return nil
+    }
+
+    func importLocalModel(from sourceURL: URL) throws -> LocalModelFile {
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+        let name = sourceURL.lastPathComponent
+        guard name.lowercased().hasSuffix(".gguf") else {
+            throw NSError(domain: "iLykAgent", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择 .gguf 格式的模型文件"])
+        }
+        let dest = modelsRootURL.appendingPathComponent(name)
+        if dest.standardizedFileURL != sourceURL.standardizedFileURL {
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.copyItem(at: sourceURL, to: dest)
+        }
+        let size = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        return LocalModelFile(fileName: name, url: dest, sizeBytes: size)
+    }
+
+    func deleteLocalModel(_ fileName: String) {
+        if let url = localModelURL(for: fileName) {
+            try? fm.removeItem(at: url)
+        }
     }
 
     // MARK: - Config
@@ -194,7 +250,7 @@ final class StorageManager {
         let env = BackupEnvelope(
             app: "iLykAgent",
             platform: "ios",
-            version: "1.0.0",
+            version: "1.1.0",
             exportedAt: Date().timeIntervalSince1970 * 1000,
             providers: config.providers,
             roles: config.roles,
@@ -206,7 +262,9 @@ final class StorageManager {
             themeMode: config.themeMode,
             enableTools: config.enableTools,
             remoteExecUrl: config.remoteExecUrl,
-            remoteExecToken: config.remoteExecToken
+            remoteExecToken: config.remoteExecToken,
+            localLLM: config.localLLM,
+            contextOpt: config.contextOpt
         )
         guard let data = try? encoder.encode(env),
               let str = String(data: data, encoding: .utf8) else {
@@ -222,7 +280,6 @@ final class StorageManager {
         }
         var updated = current
 
-        // Support both direct BackupEnvelope and Android {"data": {...}} / {"config": {...}} wrappers
         let root: [String: Any]
         if let inner = json["data"] as? [String: Any] {
             root = inner
@@ -276,6 +333,16 @@ final class StorageManager {
         }
         if let rt = (root["remote_exec_token"] ?? root["remoteExecToken"]) as? String {
             updated.remoteExecToken = rt
+        }
+        if let llmObj = root["local_llm"],
+           let lData = try? JSONSerialization.data(withJSONObject: llmObj),
+           let lCfg = try? decoder.decode(LocalLLMConfig.self, from: lData) {
+            updated.localLLM = lCfg
+        }
+        if let ctxObj = root["context_opt"],
+           let cData = try? JSONSerialization.data(withJSONObject: ctxObj),
+           let cCfg = try? decoder.decode(ContextOptConfig.self, from: cData) {
+            updated.contextOpt = cCfg
         }
 
         return updated

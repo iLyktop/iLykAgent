@@ -2,7 +2,7 @@ name: iLykAgent
 options:
   bundleIdPrefix: top.ilyk
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "16.4"
   xcodeVersion: "16.0"
   generateEmptyDirectories: true
 
@@ -10,15 +10,15 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "3"
     PRODUCT_NAME: "iLykAgent"
 
 targets:
   iLykAgent:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "16.4"
     sources:
       - path: iLykAgent/Sources
       - path: iLykAgent/Assets.xcassets
@@ -31,9 +31,17 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
         ENABLE_BITCODE: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - "-lsqlite3"
     dependencies:
+      - framework: Frameworks/llama.xcframework
+        embed: true
+        codeSign: false
       - sdk: JavaScriptCore.framework
       - sdk: WebKit.framework
       - sdk: PhotosUI.framework
+      - sdk: Metal.framework
+      - sdk: Accelerate.framework

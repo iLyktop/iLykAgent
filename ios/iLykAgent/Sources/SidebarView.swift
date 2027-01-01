@@ -21,7 +21,7 @@ struct SidebarView: View {
                     Text("iLykAgent")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(palette.textPrimary)
-                    Text("iOS Studio v1.0 · @iLyktop")
+                    Text("iOS Studio v1.1 · @iLyktop")
                         .font(.system(size: 11))
                         .foregroundColor(palette.textMuted)
                 }
@@ -51,26 +51,48 @@ struct SidebarView: View {
                         quickTile(icon: "plus.bubble.fill", label: "新对话") {
                             vm.createNewConversation()
                         }
+                        quickTile(icon: "memorychip.fill", label: "本地 GGUF") {
+                            vm.showSidebar = false
+                            vm.activeSheet = .localModels
+                        }
+                        quickTile(icon: "cpu.fill", label: "云端 API") {
+                            vm.showSidebar = false
+                            vm.activeSheet = .models
+                        }
                         quickTile(icon: "folder.fill", label: "项目管理") {
                             vm.showSidebar = false
                             vm.activeSheet = .workspace
-                        }
-                        quickTile(icon: "cpu.fill", label: "模型管理") {
-                            vm.showSidebar = false
-                            vm.activeSheet = .models
                         }
                         quickTile(icon: "bolt.shield.fill", label: "本地环境") {
                             vm.showSidebar = false
                             vm.activeSheet = .environment
                         }
-                        quickTile(icon: "globe", label: "浏览器") {
-                            vm.showSidebar = false
-                            vm.activeSheet = .browser
-                        }
                         quickTile(icon: "gearshape.fill", label: "更多设置") {
                             vm.showSidebar = false
                             vm.activeSheet = .settings
                         }
+                    }
+
+                    Button {
+                        vm.showSidebar = false
+                        vm.activeSheet = .browser
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.accent)
+                            Text("打开内置浏览器（可手动接管）")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(palette.textPrimary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.textMuted)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(palette.surfaceVariant)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
                     // Active project badge

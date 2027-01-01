@@ -8,6 +8,7 @@ final class AgentViewModel: ObservableObject {
     @Published var projects: [ProjectItem]
     @Published var conversations: [Conversation]
     @Published var memories: [MemoryEntry]
+    @Published var localModels: [LocalModelFile] = []
     @Published var activeConversationId: String?
 
     @Published var draftInput: String = ""
@@ -15,6 +16,7 @@ final class AgentViewModel: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var statusBanner: String? = nil
     @Published var errorMessage: String? = nil
+    @Published var lastContextBadge: String = ""
 
     // Navigation & Sheets
     @Published var showSidebar: Bool = false
@@ -22,6 +24,7 @@ final class AgentViewModel: ObservableObject {
 
     enum ActiveSheet: String, Identifiable {
         case models
+        case localModels
         case settings
         case workspace
         case environment
@@ -37,12 +40,18 @@ final class AgentViewModel: ObservableObject {
         self.projects = storage.loadProjects()
         self.conversations = storage.loadConversations()
         self.memories = storage.loadMemories()
+        self.localModels = storage.listLocalModels()
 
         if !self.projects.contains(where: { $0.id == config.activeProjectId }) {
             self.config.activeProjectId = self.projects.first?.id ?? "default"
         }
         self.activeConversationId = self.conversations.first?.id
         applyIdleTimer()
+        updateContextBadge()
+    }
+
+    func refreshLocalModels() {
+        localModels = StorageManager.shared.listLocalModels()
     }
 
     var activeProject: ProjectItem {
@@ -80,11 +89,19 @@ final class AgentViewModel: ObservableObject {
     }
 
     var selectedModelDisplayName: String {
-        guard let sel = config.selectedModel,
-              config.providers.contains(where: { $0.id == sel.providerId }) else {
+        guard let sel = config.selectedModel else { return "未选择模型" }
+        if sel.isLocalGGUF {
+            let short = sel.model.replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)
+            return "本地 · \(short)"
+        }
+        guard config.providers.contains(where: { $0.id == sel.providerId }) else {
             return "未选择模型"
         }
         return sel.model
+    }
+
+    var isUsingLocalModel: Bool {
+        config.selectedModel?.isLocalGGUF == true
     }
 
     func applyIdleTimer() {
@@ -94,14 +111,65 @@ final class AgentViewModel: ObservableObject {
     func saveConfig() {
         StorageManager.shared.saveConfig(config)
         applyIdleTimer()
+        updateContextBadge()
     }
 
     func saveConversations() {
         StorageManager.shared.saveConversations(conversations)
+        updateContextBadge()
     }
 
     func saveProjects() {
         StorageManager.shared.saveProjects(projects)
+    }
+
+    func updateContextBadge() {
+        guard let conv = activeConversation, !conv.messages.isEmpty else {
+            lastContextBadge = ""
+            return
+        }
+        let sys = buildSystemPrompt(config: config, projectId: config.activeProjectId, isLocal: isUsingLocalModel)
+        let prep = ContextCompressor.shared.prepare(
+            conversation: conv,
+            systemPrompt: sys,
+            isLocal: isUsingLocalModel,
+            localContextLength: config.localLLM.contextLength,
+            opt: config.contextOpt
+        )
+        let usedStr = prep.estimatedTokens >= 1000
+            ? String(format: "%.1fk", Double(prep.estimatedTokens) / 1000.0)
+            : "\(prep.estimatedTokens)"
+        let budgetStr = prep.tokenBudget >= 1000
+            ? String(format: "%.1fk", Double(prep.tokenBudget) / 1000.0)
+            : "\(prep.tokenBudget)"
+        lastContextBadge = "~\(usedStr)/\(budgetStr) tok"
+    }
+
+    // MARK: - Manual Context Compression
+    func compressActiveConversationNow() async -> String {
+        guard let idx = activeConversationIndex else { return "当前没有活动对话。" }
+        let conv = conversations[idx]
+        let keepRecent = max(2, config.contextOpt.keepRecentMessages)
+        let startIdx = min(conv.compressedUpToCount, conv.messages.count)
+        let tail = Array(conv.messages[startIdx...])
+        guard tail.count > keepRecent else {
+            return "当前对话消息较少（\(tail.count) 条），无需压缩。"
+        }
+        var cut = tail.count - keepRecent
+        while cut < tail.count && tail[cut].role == "tool" { cut += 1 }
+        guard cut > 0 && cut < tail.count else {
+            return "当前轮次已是最简状态。"
+        }
+        let toSummarize = Array(tail[0..<cut])
+        let newSummary = await generateCompressedSummary(
+            existingSummary: conv.compressedSummary,
+            messages: toSummarize,
+            config: config
+        )
+        conversations[idx].compressedSummary = newSummary
+        conversations[idx].compressedUpToCount = startIdx + cut
+        saveConversations()
+        return "已将较早的 \(cut) 条消息压缩为前情摘要（\(newSummary.count) 字），大幅释放了上下文空间。"
     }
 
     // MARK: - Conversations
@@ -120,6 +188,7 @@ final class AgentViewModel: ObservableObject {
             config.activeProjectId = c.projectId
             saveConfig()
         }
+        updateContextBadge()
         showSidebar = false
     }
 
@@ -223,7 +292,6 @@ final class AgentViewModel: ObservableObject {
             addImageAttachment(data: data, name: name)
             return
         }
-        // Save copy into active workspace too
         var relPath: String? = nil
         if let dest = StorageManager.shared.resolveSafeURL(in: config.activeProjectId, relativePath: name) {
             try? data.write(to: dest, options: .atomic)
@@ -245,17 +313,36 @@ final class AgentViewModel: ObservableObject {
         pendingAttachments.removeAll { $0.id == id }
     }
 
-    // MARK: - Send & Agent Loop
+    // MARK: - Send & Agent Loop (Unified Cloud + Local GGUF)
     func sendMessage() {
         let text = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !pendingAttachments.isEmpty else { return }
         guard !isRunning else { return }
 
-        guard let sel = config.selectedModel,
-              let provider = config.providers.first(where: { $0.id == sel.providerId }) else {
-            errorMessage = "请先在侧边栏「模型管理」中添加并选择一个模型。"
+        guard let sel = config.selectedModel else {
+            errorMessage = "请先选择云端模型或导入本地 GGUF 模型。"
             activeSheet = .models
             return
+        }
+
+        var cloudProvider: ProviderItem? = nil
+        var localModelFile: LocalModelFile? = nil
+
+        if sel.isLocalGGUF {
+            refreshLocalModels()
+            guard let found = localModels.first(where: { $0.fileName == sel.model }) else {
+                errorMessage = "未找到本地模型 \(sel.model)，请在「本地 GGUF」重新导入或选择。"
+                activeSheet = .localModels
+                return
+            }
+            localModelFile = found
+        } else {
+            guard let p = config.providers.first(where: { $0.id == sel.providerId }) else {
+                errorMessage = "当前模型所属服务商不存在，请重新选择。"
+                activeSheet = .models
+                return
+            }
+            cloudProvider = p
         }
 
         if activeConversationId == nil || activeConversationIndex == nil {
@@ -283,6 +370,7 @@ final class AgentViewModel: ObservableObject {
 
         let currentProjectId = config.activeProjectId
         let currentConfig = config
+        let isLocal = sel.isLocalGGUF
 
         runTask = Task { [weak self] in
             defer {
@@ -290,10 +378,11 @@ final class AgentViewModel: ObservableObject {
                     self?.isRunning = false
                     self?.statusBanner = nil
                     self?.applyIdleTimer()
+                    self?.updateContextBadge()
                 }
             }
 
-            if isFirstMsg && !text.isEmpty {
+            if isFirstMsg && !text.isEmpty, let provider = cloudProvider {
                 Task { [weak self] in
                     let title = await ApiClient.shared.generateTitle(provider: provider, model: sel.model, userPrompt: text)
                     await MainActor.run {
@@ -305,7 +394,7 @@ final class AgentViewModel: ObservableObject {
                 }
             }
 
-            let systemPrompt = self?.buildSystemPrompt(config: currentConfig, projectId: currentProjectId) ?? ""
+            let baseSystemPrompt = self?.buildSystemPrompt(config: currentConfig, projectId: currentProjectId, isLocal: isLocal) ?? ""
             let maxSteps = currentConfig.maxToolSteps <= 0 ? Int.max : currentConfig.maxToolSteps
             var step = 0
 
@@ -313,28 +402,99 @@ final class AgentViewModel: ObservableObject {
                 if Task.isCancelled { break }
                 step += 1
 
-                guard let idx = self?.conversations.firstIndex(where: { $0.id == convId }) else { break }
-                let historySnapshot = self?.conversations[idx].messages ?? []
+                guard let idx = self?.conversations.firstIndex(where: { $0.id == convId }),
+                      let convSnapshot = self?.conversations[idx] else { break }
 
+                // Step A: Prepare & compress context before calling LLM
+                let effLocalCtx = isLocal
+                    ? (localModelFile.map { LocalLLMEngine.shared.effectiveConfig(for: $0, userConfig: currentConfig.localLLM).contextLength } ?? currentConfig.localLLM.contextLength)
+                    : currentConfig.localLLM.contextLength
+
+                var prepared = ContextCompressor.shared.prepare(
+                    conversation: convSnapshot,
+                    systemPrompt: baseSystemPrompt,
+                    isLocal: isLocal,
+                    localContextLength: effLocalCtx,
+                    opt: currentConfig.contextOpt
+                )
+
+                // If hybrid summary compression triggered, summarize older turns and persist
+                if prepared.needsLLMSummary && !prepared.messagesToSummarize.isEmpty {
+                    self?.statusBanner = "上下文接近上限，正在压缩前情摘要..."
+                    let summary = await self?.generateCompressedSummary(
+                        existingSummary: prepared.summaryPrefix,
+                        messages: prepared.messagesToSummarize,
+                        config: currentConfig
+                    ) ?? prepared.summaryPrefix
+
+                    if let ci = self?.conversations.firstIndex(where: { $0.id == convId }) {
+                        self?.conversations[ci].compressedSummary = summary
+                        self?.conversations[ci].compressedUpToCount = prepared.nextCompressedUpToCount
+                        self?.saveConversations()
+                        prepared = ContextCompressor.shared.prepare(
+                            conversation: self!.conversations[ci],
+                            systemPrompt: baseSystemPrompt,
+                            isLocal: isLocal,
+                            localContextLength: effLocalCtx,
+                            opt: currentConfig.contextOpt
+                        )
+                    }
+                } else if prepared.compressedOldCount > 0 {
+                    if let ci = self?.conversations.firstIndex(where: { $0.id == convId }) {
+                        self?.conversations[ci].compressedSummary = prepared.summaryPrefix
+                        self?.conversations[ci].compressedUpToCount = prepared.nextCompressedUpToCount
+                        self?.saveConversations()
+                    }
+                }
+
+                let finalSystemPrompt = prepared.summaryPrefix.isEmpty
+                    ? baseSystemPrompt
+                    : "\(baseSystemPrompt)\n\n【前情对话压缩摘要】\n\(prepared.summaryPrefix)"
+
+                guard let idx2 = self?.conversations.firstIndex(where: { $0.id == convId }) else { break }
                 let assistantId = UUID().uuidString
-                self?.conversations[idx].messages.append(ChatMessage(id: assistantId, role: "assistant", content: ""))
-                self?.statusBanner = step == 1 ? "正在思考..." : "第 \(step) 步执行中..."
+                self?.conversations[idx2].messages.append(ChatMessage(id: assistantId, role: "assistant", content: ""))
+                self?.statusBanner = isLocal
+                    ? (step == 1 ? "本地 Metal 引擎推理中..." : "本地第 \(step) 步推理中...")
+                    : (step == 1 ? "正在思考..." : "第 \(step) 步执行中...")
 
                 do {
-                    let result = try await ApiClient.shared.streamCompletion(
-                        provider: provider,
-                        model: sel.model,
-                        messages: historySnapshot,
-                        systemPrompt: systemPrompt,
-                        enableTools: currentConfig.enableTools,
-                        thinkingLevel: currentConfig.thinkingLevel
-                    ) { [weak self] rawText, rawThinking in
-                        guard let self = self,
-                              let ci = self.conversations.firstIndex(where: { $0.id == convId }),
-                              let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
-                        let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
-                        self.conversations[ci].messages[mi].content = parsed.content
-                        self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+                    let result: StreamResult
+                    if let modelFile = localModelFile {
+                        result = try await LocalLLMEngine.shared.streamGenerate(
+                            modelFile: modelFile,
+                            messages: prepared.messages,
+                            systemPrompt: finalSystemPrompt,
+                            enableTools: currentConfig.enableTools,
+                            localToolMode: currentConfig.contextOpt.localToolMode,
+                            userConfig: currentConfig.localLLM
+                        ) { [weak self] rawText, rawThinking, tps in
+                            guard let self = self,
+                                  let ci = self.conversations.firstIndex(where: { $0.id == convId }),
+                                  let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
+                            let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
+                            self.conversations[ci].messages[mi].content = parsed.content
+                            self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+                            self.statusBanner = String(format: "本地 Metal 生成中 · %.1f tok/s", tps)
+                        }
+                    } else if let provider = cloudProvider {
+                        result = try await ApiClient.shared.streamCompletion(
+                            provider: provider,
+                            model: sel.model,
+                            messages: prepared.messages,
+                            systemPrompt: finalSystemPrompt,
+                            enableTools: currentConfig.enableTools,
+                            thinkingLevel: currentConfig.thinkingLevel
+                        ) { [weak self] rawText, rawThinking in
+                            guard let self = self,
+                                  let ci = self.conversations.firstIndex(where: { $0.id == convId }),
+                                  let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
+                            let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
+                            self.conversations[ci].messages[mi].content = parsed.content
+                            self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+                        }
+                    } else {
+                        break
                     }
 
                     guard let ci = self?.conversations.firstIndex(where: { $0.id == convId }),
@@ -353,7 +513,6 @@ final class AgentViewModel: ObservableObject {
                         break
                     }
 
-                    // Execute tool calls sequentially
                     for tcIdx in result.toolCalls.indices {
                         if Task.isCancelled { break }
                         let rawCall = result.toolCalls[tcIdx]
@@ -367,6 +526,7 @@ final class AgentViewModel: ObservableObject {
                             memories: memSnapshot
                         )
                         let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                        let trimmedOutput = ToolEngine.truncateOutput(outcome.output, maxChars: currentConfig.contextOpt.toolOutputMaxChars)
 
                         if let self = self,
                            let ci2 = self.conversations.firstIndex(where: { $0.id == convId }),
@@ -385,7 +545,7 @@ final class AgentViewModel: ObservableObject {
                             }
                             self.conversations[ci2].messages.append(ChatMessage(
                                 role: "tool",
-                                content: outcome.output,
+                                content: trimmedOutput,
                                 toolCallId: rawCall.id,
                                 toolName: rawCall.name
                             ))
@@ -399,7 +559,7 @@ final class AgentViewModel: ObservableObject {
                     if let ci = self?.conversations.firstIndex(where: { $0.id == convId }),
                        let mi = self?.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }),
                        self?.conversations[ci].messages[mi].content.isEmpty == true {
-                        self?.conversations[ci].messages[mi].content = "⚠️ 请求失败：\(error.localizedDescription)"
+                        self?.conversations[ci].messages[mi].content = "⚠️ 推理失败：\(error.localizedDescription)"
                     }
                     self?.saveConversations()
                     break
@@ -409,11 +569,56 @@ final class AgentViewModel: ObservableObject {
     }
 
     func stopGeneration() {
+        LocalLLMEngine.shared.cancelCurrentGeneration()
         runTask?.cancel()
         runTask = nil
         isRunning = false
         statusBanner = nil
         applyIdleTimer()
+    }
+
+    private func generateCompressedSummary(
+        existingSummary: String,
+        messages: [ChatMessage],
+        config: AppConfig
+    ) async -> String {
+        let prompt = ContextCompressor.shared.buildSummaryPrompt(existingSummary: existingSummary, messages: messages)
+        let summaryMsg = ChatMessage(role: "user", content: prompt)
+
+        if let sel = config.selectedModel {
+            if sel.isLocalGGUF,
+               let file = localModels.first(where: { $0.fileName == sel.model }) {
+                var fastCfg = config.localLLM
+                fastCfg.maxPredictTokens = 260
+                fastCfg.temperature = 0.2
+                if let res = try? await LocalLLMEngine.shared.streamGenerate(
+                    modelFile: file,
+                    messages: [summaryMsg],
+                    systemPrompt: "你是高效的上下文压缩助手，只输出简明要点摘要。",
+                    enableTools: false,
+                    localToolMode: "off",
+                    userConfig: fastCfg,
+                    onDelta: { _, _, _ in }
+                ) {
+                    let parsed = Self.extractThinkTags(res.text, existingThinking: "")
+                    if !parsed.content.isEmpty { return String(parsed.content.prefix(1200)) }
+                }
+            } else if let provider = config.providers.first(where: { $0.id == sel.providerId }) {
+                if let res = try? await ApiClient.shared.streamCompletion(
+                    provider: provider,
+                    model: sel.model,
+                    messages: [summaryMsg],
+                    systemPrompt: "你是高效的上下文压缩助手，只输出简明要点摘要。",
+                    enableTools: false,
+                    thinkingLevel: "off",
+                    onDelta: { _, _ in }
+                ) {
+                    let parsed = Self.extractThinkTags(res.text, existingThinking: "")
+                    if !parsed.content.isEmpty { return String(parsed.content.prefix(1500)) }
+                }
+            }
+        }
+        return ContextCompressor.shared.buildRuleDigest(existingSummary: existingSummary, messages: messages)
     }
 
     // MARK: - Config Backup
@@ -436,29 +641,36 @@ final class AgentViewModel: ObservableObject {
         errorMessage = msg
     }
 
-    private func buildSystemPrompt(config: AppConfig, projectId: String) -> String {
+    private func buildSystemPrompt(config: AppConfig, projectId: String, isLocal: Bool) -> String {
         var parts: [String] = []
-        parts.append("""
-        你是 iLykAgent（iOS 原生版），一个运行在用户 iPhone 本地的全功能 AI Agent。
-        当前工作区项目 ID: \(projectId)（已与 iPhone「文件」App 共享）。
-        你拥有以下本地能力：
-        - 文件读写与正则搜索（list_files / read_file / write_file / edit_file / delete_file / search_files）
-        - 内置 JavaScriptCore 引擎（run_js，支持 readFile/writeFile/listFiles/console.log）
-        - 内置 SQLite3 数据库（run_sql）
-        - 内置 WKWebView 浏览器（browser_*，遇到登录/验证码可提示用户点击右上角浏览器按钮手动接管）
-        - 网络抓取与搜索（fetch_url / web_search）
-        - AI 绘图（generate_image，直接输出 Markdown 图片语法 ![alt](url)）
-        - 跨对话长期记忆（remember / recall）与任务计划（create_plan）
-        - 若用户配置了远程 Linux 桥接，也可调用 run_command 执行 Shell 命令。
-        回答简洁清晰，涉及代码使用 Markdown 代码块。
-        """)
+        if isLocal {
+            parts.append("""
+            你是 iLykAgent（iOS 本地 Metal 引擎版）。当前项目目录: \(projectId)。
+            回答直接简洁；需要读写文件、运行 JS/SQL 或查网页时再调用工具，否则直接作答。
+            """)
+        } else {
+            parts.append("""
+            你是 iLykAgent（iOS 原生版），一个运行在用户 iPhone 本地的全功能 AI Agent。
+            当前工作区项目 ID: \(projectId)（已与 iPhone「文件」App 共享）。
+            你拥有以下本地能力：
+            - 文件读写与正则搜索（list_files / read_file / write_file / edit_file / delete_file / search_files）
+            - 内置 JavaScriptCore 引擎（run_js，支持 readFile/writeFile/listFiles/console.log）
+            - 内置 SQLite3 数据库（run_sql）
+            - 内置 WKWebView 浏览器（browser_*，遇到登录/验证码可提示用户点击右上角浏览器按钮手动接管）
+            - 网络抓取与搜索（fetch_url / web_search）
+            - AI 绘图（generate_image，直接输出 Markdown 图片语法 ![alt](url)）
+            - 跨对话长期记忆（remember / recall）与任务计划（create_plan）
+            - 若用户配置了远程 Linux 桥接，也可调用 run_command 执行 Shell 命令。
+            回答简洁清晰，涉及代码使用 Markdown 代码块。
+            """)
+        }
         if !memories.isEmpty {
-            let memTxt = memories.prefix(20).map { "- \($0.key): \($0.value)" }.joined(separator: "\n")
-            parts.append("【跨对话长期记忆】\n\(memTxt)")
+            let memTxt = memories.prefix(isLocal ? 6 : 20).map { "- \($0.key): \($0.value)" }.joined(separator: "\n")
+            parts.append("【长期记忆】\n\(memTxt)")
         }
         let userSys = config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !userSys.isEmpty {
-            parts.append("【用户自定义系统提示词】\n\(userSys)")
+            parts.append("【自定义提示词】\n\(userSys)")
         }
         return parts.joined(separator: "\n\n")
     }
@@ -481,7 +693,6 @@ final class AgentViewModel: ObservableObject {
             content = regex.stringByReplacingMatches(in: content, range: NSRange(location: 0, length: ns.length), withTemplate: "")
         }
 
-        // Handle unclosed streaming <think> tag
         if let openRange = content.range(of: "<think>", options: .caseInsensitive) {
             let tail = String(content[openRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty { thinkParts.append(tail) }

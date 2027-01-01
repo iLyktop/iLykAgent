@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to upload IPA to (e.g. ios-v1.0.0; leave empty to use ios-v1.0.0)'
+        description: 'Release tag to upload IPA to (e.g. ios-v1.1.0; leave empty to read MARKETING_VERSION)'
         required: false
         type: string
 
@@ -29,6 +29,18 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Download official llama.cpp Metal XCFramework
+        run: |
+          LLAMA_TAG="b13879"
+          mkdir -p ios/Frameworks /tmp/llama_xcfw
+          curl -fSL "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip" -o /tmp/llama_xcfw/llama.zip
+          unzip -q /tmp/llama_xcfw/llama.zip -d /tmp/llama_xcfw/out
+          XCFW_PATH=$(find /tmp/llama_xcfw/out -maxdepth 3 -type d -name "llama.xcframework" | head -n 1)
+          echo "Found xcframework at: ${XCFW_PATH}"
+          test -n "${XCFW_PATH}"
+          cp -R "${XCFW_PATH}" ios/Frameworks/llama.xcframework
+          ls -la ios/Frameworks/llama.xcframework
 
       - name: Determine release tag
         id: meta
@@ -69,6 +81,10 @@ jobs:
           rm -rf ipa_tmp && mkdir -p ipa_tmp/Payload
           cp -R ios/build/Build/Products/Release-iphoneos/iLykAgent.app ipa_tmp/Payload/
           plutil -p ipa_tmp/Payload/iLykAgent.app/Info.plist
+          ls -la ipa_tmp/Payload/iLykAgent.app/Frameworks/ || true
+          if [ -d "ipa_tmp/Payload/iLykAgent.app/Frameworks/llama.framework" ]; then
+            codesign --force --sign - ipa_tmp/Payload/iLykAgent.app/Frameworks/llama.framework
+          fi
           codesign --force --deep --sign - ipa_tmp/Payload/iLykAgent.app
           codesign --verify --deep --strict ipa_tmp/Payload/iLykAgent.app || true
           (cd ipa_tmp && zip -r -X -9 "../${{ steps.meta.outputs.ipa_name }}" Payload)
@@ -79,15 +95,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: "iLykAgent iOS ${{ steps.meta.outputs.tag }}"
+          name: "iLykAgent iOS ${{ steps.meta.outputs.tag }} — 本地 GGUF (Metal) + 智能内存分配 + 上下文压缩"
           body: |
             ## iLykAgent iOS ${{ steps.meta.outputs.tag }}
-            - 修复 XcodeGen 覆盖 `Info.plist` 导致缺少 `CFBundleDisplayName`、`LSRequiresIPhoneOS`、`UIFileSharingEnabled`、`NSAppTransportSecurity`、`UILaunchScreen` 的问题
-            - 为 `.app` 补齐标准 Ad-Hoc 签名结构（`LC_CODE_SIGNATURE` + `_CodeSignature/CodeResources`），并使用标准无扩展属性 ZIP（`zip -r -X -9`）打包，提升各类签名工具（轻松签 / 全能签 / 魔签 / SideStore / AltStore / Sideloadly / TrollStore）的导入兼容性
-            - 纯原生 SwiftUI + iOS 16+，内置 JavaScriptCore、SQLite3、WKWebView 可接管浏览器、22 个 Agent 工具与安卓互通 JSON 备份
+            - **本地 GGUF 模型离线推理（`llama.cpp` + Apple Metal GPU 加速）**：支持文件导入、Files 目录放入与直链下载，与云端模型统一接口随时切换，并原生支持 `<tool_call>` 工具调用
+            - **实时内存读取 & 智能内存分配**：实时监控设备总内存、当前 App 占用与系统安全余量（`os_proc_available_memory`），按机型自动推荐上下文窗口、KV 缓存量化（`Q4_0`/`Q8_0`/`F16`）、FlashAttention、Metal GPU 卸载层数、Batch 大小等；**全部参数支持用户手动自由修改**，支持一键释放内存与系统内存警告自动卸载
+            - **多轮上下文压缩防爆窗（本地 & 云端通用）**：
+              - 精简核心 7 工具集 / 全量 22 工具集 / 关闭工具自由切换
+              - 自动折叠历史旧工具长输出 + 单次工具输出最大字符数可调
+              - 滚动前情摘要压缩 / 极速规则裁剪（阈值与保留消息条数全可调），对话顶部实时显示估算 Token 与一键压缩按钮
 
-            ## 安装说明
-            - 请直接下载下方 **Assets** 中的 `iLykAgent-${{ steps.meta.outputs.tag }}-unsigned.ipa`（约 4.5 MB），再导入到你的签名工具或 TrollStore 安装。
+            ## 安装说明（iOS 16.4+）
+            - 下载下方 **Assets** 中的 `iLykAgent-${{ steps.meta.outputs.tag }}-unsigned.ipa`，导入你的签名工具或 TrollStore 安装即可（可覆盖升级 `v1.0.1`）。
           files: ${{ steps.meta.outputs.ipa_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

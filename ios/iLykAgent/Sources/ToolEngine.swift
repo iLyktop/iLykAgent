@@ -271,6 +271,52 @@ final class ToolEngine {
         )
     ]
 
+    static let compactToolNames: Set<String> = [
+        "list_files", "read_file", "write_file", "run_js", "run_sql", "fetch_url", "browser_navigate"
+    ]
+
+    static func specs(forMode mode: String) -> [ToolSpec] {
+        switch mode {
+        case "off": return []
+        case "compact": return allSpecs.filter { compactToolNames.contains($0.name) }
+        default: return allSpecs
+        }
+    }
+
+    static func localToolsPrompt(mode: String) -> String {
+        let list = specs(forMode: mode)
+        guard !list.isEmpty else { return "" }
+        let lines = list.map { spec -> String in
+            let props = (spec.parametersSchema["properties"] as? [String: [String: Any]]) ?? [:]
+            let req = Set((spec.parametersSchema["required"] as? [String]) ?? [])
+            let paramsDesc = props.keys.sorted().map { k -> String in
+                let typeStr = (props[k]?["type"] as? String) ?? "string"
+                let mark = req.contains(k) ? "*" : ""
+                return "\(k)\(mark):\(typeStr)"
+            }.joined(separator: ", ")
+            return "- \(spec.name)(\(paramsDesc)): \(spec.description)"
+        }.joined(separator: "\n")
+
+        return """
+        【工具调用规范】
+        如需调用工具，请严格输出以下标签格式（可连续输出多个），不要在标签内写注释：
+        <tool_call>{"name":"工具名","arguments":{"参数名":"值"}}</tool_call>
+        可用工具（带*为必填）：
+        \(lines)
+        """
+    }
+
+    static func truncateOutput(_ raw: String, maxChars: Int) -> String {
+        let limit = max(200, maxChars)
+        guard raw.count > limit else { return raw }
+        let headLen = Int(Double(limit) * 0.72)
+        let tailLen = max(80, limit - headLen - 40)
+        let head = String(raw.prefix(headLen))
+        let tail = String(raw.suffix(tailLen))
+        let omitted = raw.count - headLen - tailLen
+        return "\(head)\n\n...[已截断 \(omitted) 字符以节省上下文]...\n\n\(tail)"
+    }
+
     static func openAIToolsPayload() -> [[String: Any]] {
         allSpecs.map { spec in
             [

@@ -92,28 +92,50 @@ struct ChatView: View {
             }
 
             Menu {
-                if vm.availableModels.isEmpty {
-                    Button("前往模型管理添加...") { vm.activeSheet = .models }
-                } else {
-                    ForEach(Array(vm.availableModels.enumerated()), id: \.offset) { _, item in
-                        let isSel = vm.config.selectedModel?.providerId == item.provider.id && vm.config.selectedModel?.model == item.model
-                        Button {
-                            vm.config.selectedModel = ModelSelection(providerId: item.provider.id, model: item.model)
-                            vm.saveConfig()
-                        } label: {
-                            HStack {
-                                Text("\(item.model) (\(item.provider.name))")
-                                if isSel { Image(systemName: "checkmark") }
+                if !vm.localModels.isEmpty {
+                    Section("本地 GGUF 模型（离线 Metal 加速）") {
+                        ForEach(vm.localModels) { file in
+                            let isSel = vm.config.selectedModel?.isLocalGGUF == true && vm.config.selectedModel?.model == file.fileName
+                            Button {
+                                vm.config.selectedModel = ModelSelection(providerId: ModelSelection.localGGUFProviderId, model: file.fileName)
+                                vm.saveConfig()
+                            } label: {
+                                HStack {
+                                    Text("本地 · \(file.fileName) (\(file.sizeDisplay))")
+                                    if isSel { Image(systemName: "checkmark") }
+                                }
                             }
                         }
                     }
-                    Divider()
-                    Button("管理模型与 API Key...") { vm.activeSheet = .models }
                 }
+                if !vm.availableModels.isEmpty {
+                    Section("云端 API 模型") {
+                        ForEach(Array(vm.availableModels.enumerated()), id: \.offset) { _, item in
+                            let isSel = vm.config.selectedModel?.providerId == item.provider.id && vm.config.selectedModel?.model == item.model
+                            Button {
+                                vm.config.selectedModel = ModelSelection(providerId: item.provider.id, model: item.model)
+                                vm.saveConfig()
+                            } label: {
+                                HStack {
+                                    Text("\(item.model) (\(item.provider.name))")
+                                    if isSel { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button("导入/管理本地 GGUF 模型...") { vm.activeSheet = .localModels }
+                Button("管理云端 API 模型...") { vm.activeSheet = .models }
             } label: {
                 HStack(spacing: 4) {
+                    if vm.isUsingLocalModel {
+                        Image(systemName: "memorychip")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(palette.ok)
+                    }
                     Text(vm.selectedModelDisplayName)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(palette.textPrimary)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
@@ -128,23 +150,23 @@ struct ChatView: View {
 
             Spacer()
 
-            Button { vm.activeSheet = .environment } label: {
-                Image(systemName: "bolt.shield")
+            Button { vm.activeSheet = .localModels } label: {
+                Image(systemName: "memorychip")
                     .font(.system(size: 16))
-                    .foregroundColor(palette.textSecondary)
-                    .padding(6)
+                    .foregroundColor(vm.isUsingLocalModel ? palette.ok : palette.textSecondary)
+                    .padding(5)
             }
             Button { vm.activeSheet = .browser } label: {
                 Image(systemName: "globe")
                     .font(.system(size: 16))
                     .foregroundColor(palette.textSecondary)
-                    .padding(6)
+                    .padding(5)
             }
             Button { vm.createNewConversation() } label: {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 16))
                     .foregroundColor(palette.accent)
-                    .padding(6)
+                    .padding(5)
             }
         }
         .padding(.horizontal, 10)
@@ -157,6 +179,37 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if !vm.lastContextBadge.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "gauge.medium")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.accent)
+                            Text("上下文 \(vm.lastContextBadge)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(palette.textSecondary)
+                            Spacer()
+                            Button {
+                                Task {
+                                    let res = await vm.compressActiveConversationNow()
+                                    vm.statusBanner = res
+                                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                    if !vm.isRunning { vm.statusBanner = nil }
+                                }
+                            } label: {
+                                Text("压缩上下文")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(palette.accent)
+                            }
+                            .disabled(vm.isRunning)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceVariant.opacity(0.85))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    if !conv.compressedSummary.isEmpty {
+                        CompressedSummaryCard(summary: conv.compressedSummary, count: conv.compressedUpToCount)
+                    }
                     if !conv.planSteps.isEmpty {
                         planCard(steps: conv.planSteps)
                     }
@@ -238,8 +291,8 @@ struct ChatView: View {
                 .padding(.top, 6)
 
                 HStack(spacing: 10) {
-                    Button { vm.activeSheet = .models } label: {
-                        Label("配置模型 API", systemImage: "cpu")
+                    Button { vm.activeSheet = .localModels } label: {
+                        Label("导入本地 GGUF", systemImage: "memorychip")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
@@ -247,8 +300,8 @@ struct ChatView: View {
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                     }
-                    Button { vm.activeSheet = .environment } label: {
-                        Label("查看本地环境", systemImage: "bolt.shield")
+                    Button { vm.activeSheet = .models } label: {
+                        Label("配置云端 API", systemImage: "cpu")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
@@ -494,3 +547,34 @@ struct ToolCallCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }
+
+struct CompressedSummaryCard: View {
+    let summary: String
+    let count: Int
+    @State private var expanded = false
+    @Environment(\.ilykPalette) private var palette
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            Text(summary)
+                .font(.system(size: 12))
+                .foregroundColor(palette.textSecondary)
+                .textSelection(.enabled)
+                .padding(.top, 4)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(palette.ok)
+                Text("已压缩前 \(count) 条历史消息为摘要")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(palette.textSecondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.okSoft.opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+

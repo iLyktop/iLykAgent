@@ -208,6 +208,38 @@ struct MoreSettingsView: View {
                     }
                 }
 
+                Section("上下文压缩与防爆窗设置") {
+                    Toggle("多轮自动压缩上下文", isOn: $vm.config.contextOpt.autoCompress)
+                    Toggle("自动折叠历史旧工具输出", isOn: $vm.config.contextOpt.foldOldToolOutputs)
+                    Picker("压缩策略", selection: $vm.config.contextOpt.strategy) {
+                        Text("智能折叠 + 滚动摘要").tag("hybrid_summary")
+                        Text("极速规则裁剪（零推理）").tag("prune_tools")
+                    }
+                    Picker("单次工具输出上限", selection: $vm.config.contextOpt.toolOutputMaxChars) {
+                        Text("600 字").tag(600)
+                        Text("1200 字").tag(1200)
+                        Text("1800 字").tag(1800)
+                        Text("3200 字").tag(3200)
+                        Text("6000 字").tag(6000)
+                        Text("12000 字").tag(12000)
+                    }
+                    Picker("云端上下文预算", selection: $vm.config.contextOpt.cloudContextBudget) {
+                        Text("16K tokens").tag(16000)
+                        Text("32K tokens").tag(32000)
+                        Text("64K tokens").tag(64000)
+                        Text("128K tokens").tag(128000)
+                    }
+                    Button {
+                        vm.saveConfig()
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            vm.activeSheet = .localModels
+                        }
+                    } label: {
+                        Label("前往「本地 GGUF 与内存智能分配」", systemImage: "memorychip")
+                    }
+                }
+
                 Section("自定义系统提示词") {
                     TextEditor(text: $vm.config.systemPrompt)
                         .frame(height: 90)
@@ -232,7 +264,7 @@ struct MoreSettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("iOS v1.0.0 (Native SwiftUI)")
+                        Text("iOS v1.1.0 (SwiftUI + llama.cpp Metal)")
                             .foregroundColor(palette.textMuted)
                     }
                     Button {
