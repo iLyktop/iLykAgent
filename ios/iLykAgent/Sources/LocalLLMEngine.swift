@@ -80,6 +80,7 @@ final class LocalLLMEngine: ObservableObject {
 
     private var modelPtr: OpaquePointer? = nil
     private var ctxPtr: OpaquePointer? = nil
+    private var activeScopedURL: URL? = nil
     private var loadedConfigHash: String = ""
     private let workerBox = LlamaWorkerBox()
     private let workerQueue = DispatchQueue(label: "top.ilyk.iLykAgent.llama", qos: .userInitiated)
@@ -110,10 +111,8 @@ final class LocalLLMEngine: ObservableObject {
     func recommend(for modelSizeBytes: Int64) -> SmartMemoryRecommendation {
         let snap = DeviceMemorySnapshot.current()
         memorySnapshot = snap
-        // If this model is already loaded, add its footprint back to estimate clean ceiling
         let effectiveCeilingMB = snap.availableMB + (loadedModelName != nil ? snap.appUsedMB * 0.75 : 0)
         let modelMB = Double(modelSizeBytes) / (1024.0 * 1024.0)
-        // Metal + runtime buffers typically need ~1.18x of model file size + KV cache
         let headroomMB = effectiveCeilingMB - (modelMB * 1.12)
         let cpuCount = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
 
@@ -203,68 +202,89 @@ final class LocalLLMEngine: ObservableObject {
             refreshMemory()
         }
 
-        let path = file.url.path
-        let box = self.workerBox
-        let result: (OpaquePointer, OpaquePointer, String, Int) = try await withCheckedThrowingContinuation { cont in
-            workerQueue.async {
-                box.ensureBackendInitialized()
-
-                var mparams = llama_model_default_params()
-                mparams.n_gpu_layers = eff.gpuLayers >= 99 ? -1 : Int32(max(0, eff.gpuLayers))
-
-                guard let m = llama_model_load_from_file(path, mparams) else {
-                    cont.resume(throwing: NSError(domain: "LocalLLM", code: 1, userInfo: [NSLocalizedDescriptionKey: "模型加载失败，可能是 GGUF 文件损坏或内存不足"]))
-                    return
-                }
-
-                var cparams = llama_context_default_params()
-                cparams.n_ctx = UInt32(max(512, eff.contextLength))
-                cparams.n_batch = UInt32(max(64, min(eff.batchSize, eff.contextLength)))
-                cparams.n_ubatch = cparams.n_batch
-                let nThreads = eff.threads > 0 ? Int32(eff.threads) : Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
-                cparams.n_threads = nThreads
-                cparams.n_threads_batch = nThreads
-                cparams.flash_attn_type = eff.flashAttention ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
-                cparams.offload_kqv = eff.gpuLayers > 0
-
-                let kvType: ggml_type
-                switch eff.kvCacheType {
-                case "q4_0": kvType = GGML_TYPE_Q4_0
-                case "f16": kvType = GGML_TYPE_F16
-                default: kvType = GGML_TYPE_Q8_0
-                }
-                cparams.type_k = kvType
-                cparams.type_v = kvType
-
-                guard let c = llama_init_from_model(m, cparams) else {
-                    llama_model_free(m)
-                    cont.resume(throwing: NSError(domain: "LocalLLM", code: 2, userInfo: [NSLocalizedDescriptionKey: "创建上下文失败（n_ctx=\(eff.contextLength)），请调小上下文或改为 Q4_0 KV 缓存"]))
-                    return
-                }
-
-                var descBuf = [CChar](repeating: 0, count: 256)
-                let len = llama_model_desc(m, &descBuf, descBuf.count)
-                let desc = len > 0 ? String(cString: descBuf) : file.fileName
-                let actualCtx = Int(llama_n_ctx(c))
-                cont.resume(returning: (m, c, desc, actualCtx))
+        // Resolve external security-scoped URL if needed and keep permission open while model is loaded
+        var targetURL = file.url
+        if let bm = file.bookmarkData {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                targetURL = resolved
             }
         }
+        var didStartScope = false
+        if file.isExternalReference {
+            didStartScope = targetURL.startAccessingSecurityScopedResource()
+        }
 
-        self.modelPtr = result.0
-        self.ctxPtr = result.1
-        self.loadedModelName = file.fileName
-        self.loadedModelDesc = result.2
-        self.loadedContextLength = result.3
-        self.loadedConfigHash = hash
-        self.statusNote = "已就绪：\(file.fileName)（ctx=\(result.3)）"
+        let path = targetURL.path
+        let box = self.workerBox
+        do {
+            let result: (OpaquePointer, OpaquePointer, String, Int) = try await withCheckedThrowingContinuation { cont in
+                workerQueue.async {
+                    box.ensureBackendInitialized()
+
+                    var mparams = llama_model_default_params()
+                    mparams.n_gpu_layers = eff.gpuLayers >= 99 ? -1 : Int32(max(0, eff.gpuLayers))
+
+                    guard let m = llama_model_load_from_file(path, mparams) else {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 1, userInfo: [NSLocalizedDescriptionKey: "模型加载失败，可能是 GGUF 文件损坏、权限失效或内存不足"]))
+                        return
+                    }
+
+                    var cparams = llama_context_default_params()
+                    cparams.n_ctx = UInt32(max(512, eff.contextLength))
+                    cparams.n_batch = UInt32(max(64, min(eff.batchSize, eff.contextLength)))
+                    cparams.n_ubatch = cparams.n_batch
+                    let nThreads = eff.threads > 0 ? Int32(eff.threads) : Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
+                    cparams.n_threads = nThreads
+                    cparams.n_threads_batch = nThreads
+                    cparams.flash_attn_type = eff.flashAttention ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+                    cparams.offload_kqv = eff.gpuLayers > 0
+
+                    let kvType: ggml_type
+                    switch eff.kvCacheType {
+                    case "q4_0": kvType = GGML_TYPE_Q4_0
+                    case "f16": kvType = GGML_TYPE_F16
+                    default: kvType = GGML_TYPE_Q8_0
+                    }
+                    cparams.type_k = kvType
+                    cparams.type_v = kvType
+
+                    guard let c = llama_init_from_model(m, cparams) else {
+                        llama_model_free(m)
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 2, userInfo: [NSLocalizedDescriptionKey: "创建上下文失败（n_ctx=\(eff.contextLength)），请调小上下文或改为 Q4_0 KV 缓存"]))
+                        return
+                    }
+
+                    var descBuf = [CChar](repeating: 0, count: 256)
+                    let len = llama_model_desc(m, &descBuf, descBuf.count)
+                    let desc = len > 0 ? String(cString: descBuf) : file.fileName
+                    let actualCtx = Int(llama_n_ctx(c))
+                    cont.resume(returning: (m, c, desc, actualCtx))
+                }
+            }
+
+            self.modelPtr = result.0
+            self.ctxPtr = result.1
+            self.activeScopedURL = didStartScope ? targetURL : nil
+            self.loadedModelName = file.fileName
+            self.loadedModelDesc = result.2
+            self.loadedContextLength = result.3
+            self.loadedConfigHash = hash
+            self.statusNote = "已就绪：\(file.fileName)（ctx=\(result.3)）"
+        } catch {
+            if didStartScope { targetURL.stopAccessingSecurityScopedResource() }
+            throw error
+        }
     }
 
     func unload() {
         workerBox.isCancelled = true
         let m = modelPtr
         let c = ctxPtr
+        let scopedURL = activeScopedURL
         modelPtr = nil
         ctxPtr = nil
+        activeScopedURL = nil
         loadedModelName = nil
         loadedModelDesc = ""
         loadedContextLength = 0
@@ -272,6 +292,11 @@ final class LocalLLMEngine: ObservableObject {
         workerQueue.async {
             if let c = c { llama_free(c) }
             if let m = m { llama_model_free(m) }
+            if let scopedURL = scopedURL {
+                DispatchQueue.main.async {
+                    scopedURL.stopAccessingSecurityScopedResource()
+                }
+            }
         }
         statusNote = "模型已卸载，内存已释放"
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in

@@ -14,6 +14,7 @@ final class StorageManager {
     private let projectsFile: URL
     private let conversationsFile: URL
     private let memoriesFile: URL
+    private let externalModelsFile: URL
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -38,12 +39,26 @@ final class StorageManager {
         projectsFile = appDataURL.appendingPathComponent("projects.json")
         conversationsFile = appDataURL.appendingPathComponent("conversations.json")
         memoriesFile = appDataURL.appendingPathComponent("memories.json")
+        externalModelsFile = appDataURL.appendingPathComponent("external_models.json")
 
         let defaultDir = projectsRootURL.appendingPathComponent("default", isDirectory: true)
         try? fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
     }
 
     // MARK: - Local GGUF Models
+    private func loadExternalModelRecords() -> [ExternalModelRecord] {
+        guard let data = try? Data(contentsOf: externalModelsFile),
+              let items = try? decoder.decode([ExternalModelRecord].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private func saveExternalModelRecords(_ items: [ExternalModelRecord]) {
+        guard let data = try? encoder.encode(items) else { return }
+        try? data.write(to: externalModelsFile, options: .atomic)
+    }
+
     func listLocalModels() -> [LocalModelFile] {
         var found: [LocalModelFile] = []
         let scanDirs = [modelsRootURL, documentsURL]
@@ -58,7 +73,21 @@ final class StorageManager {
                 let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
                 if vals?.isDirectory == true { continue }
                 let size = Int64(vals?.fileSize ?? 0)
-                found.append(LocalModelFile(fileName: name, url: url, sizeBytes: size))
+                found.append(LocalModelFile(fileName: name, url: url, sizeBytes: size, isExternalReference: false, bookmarkData: nil))
+            }
+        }
+        for rec in loadExternalModelRecords() {
+            guard !seen.contains(rec.fileName) else { continue }
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: rec.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                seen.insert(rec.fileName)
+                found.append(LocalModelFile(
+                    fileName: rec.fileName,
+                    url: resolved,
+                    sizeBytes: rec.sizeBytes,
+                    isExternalReference: true,
+                    bookmarkData: rec.bookmarkData
+                ))
             }
         }
         return found.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
@@ -69,16 +98,53 @@ final class StorageManager {
         if fm.fileExists(atPath: inModels.path) { return inModels }
         let inDocs = documentsURL.appendingPathComponent(fileName)
         if fm.fileExists(atPath: inDocs.path) { return inDocs }
+        if let rec = loadExternalModelRecords().first(where: { $0.fileName == fileName }) {
+            var stale = false
+            return try? URL(resolvingBookmarkData: rec.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        }
         return nil
     }
 
+    /// Smart import: tries zero-copy security-scoped bookmark first (instant for 3GB+ models!),
+    /// falling back to copying into Documents/models/ if the provider doesn't support in-place bookmarks.
     func importLocalModel(from sourceURL: URL) throws -> LocalModelFile {
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
         let name = sourceURL.lastPathComponent
         guard name.lowercased().hasSuffix(".gguf") else {
-            throw NSError(domain: "iLykAgent", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择 .gguf 格式的模型文件"])
+            throw NSError(domain: "iLykAgent", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择 .gguf 格式的模型文件（当前：\(name)）"])
         }
+
+        let size = Int64((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        if size < 1024 {
+            throw NSError(domain: "iLykAgent", code: 3, userInfo: [NSLocalizedDescriptionKey: "文件过小（\(size) 字节），请确认不是未下载完的占位文件"])
+        }
+
+        // If already inside our Documents/models or Documents, no copy needed
+        let srcPath = sourceURL.standardizedFileURL.path
+        if srcPath.hasPrefix(modelsRootURL.standardizedFileURL.path + "/") ||
+            srcPath.hasPrefix(documentsURL.standardizedFileURL.path + "/") {
+            return LocalModelFile(fileName: name, url: sourceURL, sizeBytes: size, isExternalReference: false, bookmarkData: nil)
+        }
+
+        // Try zero-copy bookmark first
+        if let bm = try? sourceURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                let testAccess = resolved.startAccessingSecurityScopedResource()
+                let readable = fm.isReadableFile(atPath: resolved.path)
+                if testAccess { resolved.stopAccessingSecurityScopedResource() }
+                if readable {
+                    var recs = loadExternalModelRecords().filter { $0.fileName != name }
+                    recs.append(ExternalModelRecord(fileName: name, bookmarkData: bm, sizeBytes: size))
+                    saveExternalModelRecords(recs)
+                    return LocalModelFile(fileName: name, url: resolved, sizeBytes: size, isExternalReference: true, bookmarkData: bm)
+                }
+            }
+        }
+
+        // Fallback: copy into Documents/models/
         let dest = modelsRootURL.appendingPathComponent(name)
         if dest.standardizedFileURL != sourceURL.standardizedFileURL {
             if fm.fileExists(atPath: dest.path) {
@@ -86,12 +152,15 @@ final class StorageManager {
             }
             try fm.copyItem(at: sourceURL, to: dest)
         }
-        let size = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        return LocalModelFile(fileName: name, url: dest, sizeBytes: size)
+        let copiedSize = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int(size))
+        return LocalModelFile(fileName: name, url: dest, sizeBytes: copiedSize, isExternalReference: false, bookmarkData: nil)
     }
 
-    func deleteLocalModel(_ fileName: String) {
-        if let url = localModelURL(for: fileName) {
+    func deleteLocalModel(_ file: LocalModelFile) {
+        if file.isExternalReference {
+            let recs = loadExternalModelRecords().filter { $0.fileName != file.fileName }
+            saveExternalModelRecords(recs)
+        } else if let url = localModelURL(for: file.fileName) {
             try? fm.removeItem(at: url)
         }
     }

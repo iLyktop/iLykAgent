@@ -46,5 +46,22 @@ struct ContentView: View {
             }
             .environment(\.ilykPalette, palette)
         }
+        .onOpenURL { url in
+            if url.pathExtension.lowercased() == "gguf" {
+                Task.detached(priority: .userInitiated) {
+                    if let imported = try? StorageManager.shared.importLocalModel(from: url) {
+                        await MainActor.run {
+                            vm.refreshLocalModels()
+                            vm.config.selectedModel = ModelSelection(
+                                providerId: ModelSelection.localGGUFProviderId,
+                                model: imported.fileName
+                            )
+                            vm.saveConfig()
+                            vm.activeSheet = .localModels
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -121,6 +121,8 @@ struct LocalModelFile: Identifiable, Equatable {
     var fileName: String
     var url: URL
     var sizeBytes: Int64
+    var isExternalReference: Bool = false
+    var bookmarkData: Data? = nil
 
     var sizeMB: Double { Double(sizeBytes) / (1024.0 * 1024.0) }
     var sizeDisplay: String {
@@ -129,6 +131,12 @@ struct LocalModelFile: Identifiable, Equatable {
         }
         return String(format: "%.0f MB", sizeMB)
     }
+}
+
+struct ExternalModelRecord: Codable, Equatable {
+    var fileName: String
+    var bookmarkData: Data
+    var sizeBytes: Int64
 }
 
 struct RoleItem: Identifiable, Codable, Equatable {

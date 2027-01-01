@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -106,6 +107,39 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
     }
 }
 
+struct GGUFDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        var types: [UTType] = []
+        if let custom = UTType("top.ilyk.gguf") { types.append(custom) }
+        if let ext = UTType(filenameExtension: "gguf") { types.append(ext) }
+        types.append(contentsOf: [.data, .content, .item])
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let first = urls.first {
+                onPick(first)
+            }
+        }
+    }
+}
+
 struct LocalModelView: View {
     @ObservedObject var vm: AgentViewModel
     @ObservedObject private var engine = LocalLLMEngine.shared
@@ -114,6 +148,7 @@ struct LocalModelView: View {
     @Environment(\.ilykPalette) private var palette
 
     @State private var showImporter = false
+    @State private var isImporting = false
     @State private var downloadURL = ""
     @State private var downloadName = ""
     @State private var showDownloadSheet = false
@@ -122,6 +157,16 @@ struct LocalModelView: View {
     var body: some View {
         NavigationStack {
             List {
+                if isImporting {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在导入 GGUF 模型，请稍候...")
+                                .font(.subheadline)
+                                .foregroundColor(palette.textSecondary)
+                        }
+                    }
+                }
                 memorySection
                 modelsListSection
                 memoryTuningSection
@@ -143,21 +188,27 @@ struct LocalModelView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [.data, .item],
-                allowsMultipleSelection: false
-            ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    do {
-                        let imported = try StorageManager.shared.importLocalModel(from: url)
-                        vm.refreshLocalModels()
-                        if vm.config.localLLM.autoMemoryTuning {
-                            applySmartRecommendation(for: imported)
+            .sheet(isPresented: $showImporter) {
+                GGUFDocumentPicker { url in
+                    isImporting = true
+                    Task.detached(priority: .userInitiated) {
+                        do {
+                            let imported = try StorageManager.shared.importLocalModel(from: url)
+                            await MainActor.run {
+                                isImporting = false
+                                vm.refreshLocalModels()
+                                if vm.config.localLLM.autoMemoryTuning {
+                                    applySmartRecommendation(for: imported)
+                                }
+                                let modeNote = imported.isExternalReference ? "（原位零复制引用，不占双份空间）" : "（已保存到 iLykAgent/models）"
+                                alertMessage = "导入成功：\(imported.fileName)（\(imported.sizeDisplay)）\n\(modeNote)"
+                            }
+                        } catch {
+                            await MainActor.run {
+                                isImporting = false
+                                alertMessage = "导入失败：\(error.localizedDescription)"
+                            }
                         }
-                        alertMessage = "已导入 \(imported.fileName)（\(imported.sizeDisplay)）"
-                    } catch {
-                        alertMessage = error.localizedDescription
                     }
                 }
             }
@@ -328,6 +379,15 @@ struct LocalModelView: View {
                                         .font(.caption2)
                                         .foregroundColor(palette.textMuted)
                                     riskBadge(rec.riskLevel)
+                                    if file.isExternalReference {
+                                        Text("原位引用")
+                                            .font(.system(size: 10))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(palette.surfaceVariant)
+                                            .foregroundColor(palette.textSecondary)
+                                            .clipShape(Capsule())
+                                    }
                                     if engine.loadedModelName == file.fileName {
                                         Text("已驻留内存")
                                             .font(.caption2)
@@ -386,11 +446,11 @@ struct LocalModelView: View {
                     .swipeActions {
                         Button(role: .destructive) {
                             if engine.loadedModelName == file.fileName { engine.unload() }
-                            StorageManager.shared.deleteLocalModel(file.fileName)
+                            StorageManager.shared.deleteLocalModel(file)
                             if isSelected { vm.config.selectedModel = nil; vm.saveConfig() }
                             vm.refreshLocalModels()
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            Label(file.isExternalReference ? "移除引用" : "删除", systemImage: "trash")
                         }
                     }
                 }
