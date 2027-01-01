@@ -107,10 +107,9 @@ final class LocalLLMEngine: ObservableObject {
         memorySnapshot = .current()
     }
 
-    /// Analyze device memory (including live os_proc_available_memory) and compute optimal settings for a GGUF file.
-    func recommend(for modelSizeBytes: Int64) -> SmartMemoryRecommendation {
-        let snap = DeviceMemorySnapshot.current()
-        memorySnapshot = snap
+    /// Pure helper: compute optimal settings for a GGUF file without mutating @Published state.
+    func recommend(for modelSizeBytes: Int64, snapshot: DeviceMemorySnapshot? = nil) -> SmartMemoryRecommendation {
+        let snap = snapshot ?? memorySnapshot
         let effectiveCeilingMB = snap.availableMB + (loadedModelName != nil ? snap.appUsedMB * 0.75 : 0)
         let modelMB = Double(modelSizeBytes) / (1024.0 * 1024.0)
         let headroomMB = effectiveCeilingMB - (modelMB * 1.12)
@@ -175,7 +174,7 @@ final class LocalLLMEngine: ObservableObject {
         if !userConfig.autoMemoryTuning {
             return userConfig
         }
-        let rec = recommend(for: model.sizeBytes)
+        let rec = recommend(for: model.sizeBytes, snapshot: DeviceMemorySnapshot.current())
         var cfg = userConfig
         cfg.contextLength = rec.contextLength
         cfg.gpuLayers = rec.gpuLayers

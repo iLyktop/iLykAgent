@@ -292,7 +292,7 @@ struct ChatView: View {
 
                 HStack(spacing: 10) {
                     Button { vm.activeSheet = .localModels } label: {
-                        Label("导入本地 GGUF", systemImage: "memorychip")
+                        Label("本地 GGUF 模型", systemImage: "memorychip")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)

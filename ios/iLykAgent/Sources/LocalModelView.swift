@@ -146,12 +146,18 @@ struct LocalModelView: View {
     @StateObject private var downloader = ModelDownloadManager()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.ilykPalette) private var palette
+    @Environment(\.openURL) private var openURL
 
-    @State private var showImporter = false
+    private enum LocalModalSheet: String, Identifiable {
+        case picker
+        case download
+        var id: String { rawValue }
+    }
+
+    @State private var activeModal: LocalModalSheet? = nil
     @State private var isImporting = false
     @State private var downloadURL = ""
     @State private var downloadName = ""
-    @State private var showDownloadSheet = false
     @State private var alertMessage: String? = nil
 
     var body: some View {
@@ -176,7 +182,7 @@ struct LocalModelView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新") {
+                    Button("扫描刷新") {
                         vm.refreshLocalModels()
                         engine.refreshMemory()
                     }
@@ -188,75 +194,78 @@ struct LocalModelView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showImporter) {
-                GGUFDocumentPicker { url in
-                    isImporting = true
-                    Task.detached(priority: .userInitiated) {
-                        do {
-                            let imported = try StorageManager.shared.importLocalModel(from: url)
-                            await MainActor.run {
-                                isImporting = false
-                                vm.refreshLocalModels()
-                                if vm.config.localLLM.autoMemoryTuning {
-                                    applySmartRecommendation(for: imported)
-                                }
-                                let modeNote = imported.isExternalReference ? "（原位零复制引用，不占双份空间）" : "（已保存到 iLykAgent/models）"
-                                alertMessage = "导入成功：\(imported.fileName)（\(imported.sizeDisplay)）\n\(modeNote)"
-                            }
-                        } catch {
-                            await MainActor.run {
-                                isImporting = false
-                                alertMessage = "导入失败：\(error.localizedDescription)"
-                            }
-                        }
-                    }
-                }
-            }
-            .sheet(isPresented: $showDownloadSheet) {
-                NavigationStack {
-                    Form {
-                        Section("粘贴 .gguf 下载直链（支持 HuggingFace / 魔搭镜像）") {
-                            TextField("https://.../model.gguf", text: $downloadURL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                            TextField("保存文件名（可留空自动识别）", text: $downloadName)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        }
-                        Section("iPhone 14 Pro (6GB 内存) 推荐规格") {
-                            Text("• 首选 1.5B ~ 3B Q4_K_M（约 1.0 ~ 2.0 GB）：可稳定 4096 上下文 + 全 GPU 加速\n• 进阶 Qwen3-4B Q4_K_M（约 2.5 GB）：需开启 Q4_0 KV 缓存 + 精简工具集")
-                                .font(.caption)
-                                .foregroundColor(palette.textMuted)
-                        }
-                        if downloader.isDownloading {
-                            Section("下载进度") {
-                                ProgressView(value: downloader.progress)
-                                Text(downloader.statusText).font(.caption)
-                                Button("取消下载", role: .destructive) { downloader.cancel() }
-                            }
-                        }
-                        if let err = downloader.errorText {
-                            Section {
-                                Text(err).font(.caption).foregroundColor(palette.danger)
-                            }
-                        }
-                    }
-                    .navigationTitle("链接下载 GGUF")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { showDownloadSheet = false }
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("开始下载") {
-                                downloader.startDownload(urlString: downloadURL, customName: downloadName) {
+            .sheet(item: $activeModal) { modal in
+                switch modal {
+                case .picker:
+                    GGUFDocumentPicker { url in
+                        activeModal = nil
+                        isImporting = true
+                        Task.detached(priority: .userInitiated) {
+                            do {
+                                let imported = try StorageManager.shared.importLocalModel(from: url)
+                                await MainActor.run {
+                                    isImporting = false
                                     vm.refreshLocalModels()
-                                    alertMessage = "模型下载完成！"
-                                    showDownloadSheet = false
+                                    if vm.config.localLLM.autoMemoryTuning {
+                                        applySmartRecommendation(for: imported)
+                                    }
+                                    let modeNote = imported.isExternalReference ? "（原位零复制引用，不占双份空间）" : "（已保存到 iLykAgent/models）"
+                                    alertMessage = "导入成功：\(imported.fileName)（\(imported.sizeDisplay)）\n\(modeNote)"
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    isImporting = false
+                                    alertMessage = "导入失败：\(error.localizedDescription)\n建议直接用「文件」App 把 .gguf 移动到「我的 iPhone → iLykAgent → models」后点「扫描刷新」。"
                                 }
                             }
-                            .disabled(downloader.isDownloading || downloadURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+                case .download:
+                    NavigationStack {
+                        Form {
+                            Section("粘贴 .gguf 下载直链（支持 HuggingFace / 魔搭镜像）") {
+                                TextField("https://.../model.gguf", text: $downloadURL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .keyboardType(.URL)
+                                TextField("保存文件名（可留空自动识别）", text: $downloadName)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            Section("iPhone 14 Pro (6GB 内存) 推荐规格") {
+                                Text("• 首选 1.5B ~ 3B Q4_K_M（约 1.0 ~ 2.0 GB）：可稳定 4096 上下文 + 全 GPU 加速\n• 进阶 4B Q4_K_M（约 2.5 GB）：需开启 Q4_0 KV 缓存 + 精简工具集")
+                                    .font(.caption)
+                                    .foregroundColor(palette.textMuted)
+                            }
+                            if downloader.isDownloading {
+                                Section("下载进度") {
+                                    ProgressView(value: downloader.progress)
+                                    Text(downloader.statusText).font(.caption)
+                                    Button("取消下载", role: .destructive) { downloader.cancel() }
+                                }
+                            }
+                            if let err = downloader.errorText {
+                                Section {
+                                    Text(err).font(.caption).foregroundColor(palette.danger)
+                                }
+                            }
+                        }
+                        .navigationTitle("链接下载 GGUF")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { activeModal = nil }
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("开始下载") {
+                                    downloader.startDownload(urlString: downloadURL, customName: downloadName) {
+                                        vm.refreshLocalModels()
+                                        alertMessage = "模型下载完成！"
+                                        activeModal = nil
+                                    }
+                                }
+                                .disabled(downloader.isDownloading || downloadURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
                         }
                     }
                 }
@@ -331,43 +340,80 @@ struct LocalModelView: View {
     // MARK: - Section 2: GGUF Models List
     private var modelsListSection: some View {
         Section {
-            HStack(spacing: 10) {
-                Button {
-                    showImporter = true
-                } label: {
-                    Label("导入 .gguf", systemImage: "square.and.arrow.down")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(palette.accent)
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        vm.refreshLocalModels()
+                        engine.refreshMemory()
+                        alertMessage = "已扫描 models 目录，发现 \(vm.localModels.count) 个 .gguf 模型。"
+                    } label: {
+                        Label("扫描 models", systemImage: "arrow.clockwise")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(palette.accent)
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
 
-                Button {
-                    showDownloadSheet = true
-                } label: {
-                    Label("链接下载", systemImage: "arrow.down.circle")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(palette.surfaceVariant)
-                        .foregroundColor(palette.textPrimary)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Button {
+                        openModelsFolderInFiles()
+                    } label: {
+                        Label("打开文件App", systemImage: "folder")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(palette.surfaceVariant)
+                            .foregroundColor(palette.textPrimary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                HStack(spacing: 8) {
+                    Button {
+                        activeModal = .download
+                    } label: {
+                        Label("直链下载", systemImage: "arrow.down.circle")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(palette.surfaceVariant)
+                            .foregroundColor(palette.textSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        activeModal = .picker
+                    } label: {
+                        Label("系统选择导入", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(palette.surfaceVariant)
+                            .foregroundColor(palette.textSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text("推荐方式：直接在「文件 → 我的 iPhone → iLykAgent → models」放入 .gguf 后点「扫描 models」（自签证书最稳、免重复复制）。")
+                    .font(.caption2)
+                    .foregroundColor(palette.textMuted)
             }
+            .padding(.vertical, 2)
 
             if vm.localModels.isEmpty {
-                Text("暂无本地 GGUF 模型。\n你也可以直接在 iPhone「文件 → 我的 iPhone → iLykAgent → models」目录放入 .gguf 文件，然后点左上角「刷新」。")
+                Text("当前 models 目录暂无 .gguf 模型。")
                     .font(.caption)
                     .foregroundColor(palette.textMuted)
                     .padding(.vertical, 6)
             } else {
                 ForEach(vm.localModels) { file in
                     let isSelected = vm.config.selectedModel?.isLocalGGUF == true && vm.config.selectedModel?.model == file.fileName
-                    let rec = engine.recommend(for: file.sizeBytes)
+                    let rec = engine.recommend(for: file.sizeBytes, snapshot: engine.memorySnapshot)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -378,7 +424,17 @@ struct LocalModelView: View {
                                     Text(file.sizeDisplay)
                                         .font(.caption2)
                                         .foregroundColor(palette.textMuted)
-                                    riskBadge(rec.riskLevel)
+                                    if file.sizeBytes < 1024 * 1024 {
+                                        Text("文件不完整")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(palette.danger.opacity(0.14))
+                                            .foregroundColor(palette.danger)
+                                            .clipShape(Capsule())
+                                    } else {
+                                        riskBadge(rec.riskLevel)
+                                    }
                                     if file.isExternalReference {
                                         Text("原位引用")
                                             .font(.system(size: 10))
@@ -421,6 +477,7 @@ struct LocalModelView: View {
 
                         HStack(spacing: 12) {
                             Button("按内存智能配参") {
+                                engine.refreshMemory()
                                 applySmartRecommendation(for: file)
                                 alertMessage = "已按当前设备余量为 \(file.fileName) 写入推荐参数：\n上下文 \(vm.config.localLLM.contextLength)，KV=\(vm.config.localLLM.kvCacheType.uppercased())，GPU层数=\(vm.config.localLLM.gpuLayers)"
                             }
@@ -457,6 +514,16 @@ struct LocalModelView: View {
             }
         } header: {
             Text("本地模型列表 (\(vm.localModels.count))")
+        }
+    }
+
+    private func openModelsFolderInFiles() {
+        let rawPath = StorageManager.shared.modelsRootURL.path
+        if let encoded = rawPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let url = URL(string: "shareddocuments://\(encoded)") {
+            openURL(url)
+        } else if let fallback = URL(string: "shareddocuments://") {
+            openURL(fallback)
         }
     }
 
