@@ -8,6 +8,12 @@ struct ChatView: View {
 
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
+    @FocusState private var isInputFocused: Bool
+
+    private func closeKeyboard() {
+        isInputFocused = false
+        dismissKeyboard()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
