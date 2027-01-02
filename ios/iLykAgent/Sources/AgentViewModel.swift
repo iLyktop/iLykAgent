@@ -575,7 +575,13 @@ final class AgentViewModel: ObservableObject {
                           let mi = self?.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { break }
 
                     let parsed = Self.extractThinkTags(result.text, existingThinking: result.thinking)
-                    self?.conversations[ci].messages[mi].content = parsed.content
+                    let finalContent: String
+                    if parsed.content.isEmpty && parsed.thinking.isEmpty && result.toolCalls.isEmpty {
+                        finalContent = "（本次未生成内容，可点击下方「重新生成」重试）"
+                    } else {
+                        finalContent = parsed.content
+                    }
+                    self?.conversations[ci].messages[mi].content = finalContent
                     self?.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
                     if !parsed.thinking.isEmpty {
                         let finalSec = thinkingLockedSec ?? (thinkingStart.map { Date().timeIntervalSince($0) })
@@ -768,7 +774,8 @@ final class AgentViewModel: ObservableObject {
         let closedPatterns = [
             #"<think(?:ing)?>([\s\S]*?)</think(?:ing)?>"#,
             #"<thought>([\s\S]*?)</thought>"#,
-            #"<\|channel>thought\s*([\s\S]*?)<channel\|>"#
+            #"<\|thought\|>([\s\S]*?)</?\|thought\|>"#,
+            #"<\|channel>thought\s*([\s\S]*?)<\|?channel\|>"#
         ]
         for pat in closedPatterns {
             if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
@@ -787,7 +794,7 @@ final class AgentViewModel: ObservableObject {
         }
 
         // Handle streaming unclosed tags
-        for openMarker in ["<|channel>thought", "<think>", "<thinking>", "<thought>"] {
+        for openMarker in ["<|channel>thought", "<|thought|>", "<think>", "<thinking>", "<thought>"] {
             if let openRange = content.range(of: openMarker, options: .caseInsensitive) {
                 let tail = String(content[openRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tail.isEmpty { thinkParts.append(tail) }

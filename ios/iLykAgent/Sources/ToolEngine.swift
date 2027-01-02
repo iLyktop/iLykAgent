@@ -144,13 +144,12 @@ final class ToolEngine {
         ),
         ToolSpec(
             name: "web_search",
-            description: "使用搜索引擎（必应 Bing / 百度 Baidu / 谷歌 Google / DuckDuckGo）搜索实时网页信息，返回标题、摘要和链接。",
+            description: "使用用户当前选择的搜索引擎搜索实时网页信息，返回标题、摘要和链接。",
             parametersSchema: [
                 "type": "object",
                 "properties": [
-                    "query": ["type": "string", "description": "搜索关键词"],
-                    "engine": ["type": "string", "description": "可选搜索引擎：bing | baidu | google | duckduckgo | auto，留空使用默认设置"],
-                    "max_results": ["type": "integer", "description": "最多返回条数，默认 8"]
+                    "query": ["type": "string", "description": "简洁精准的搜索关键词"],
+                    "max_results": ["type": "integer", "description": "最多返回条数，默认 6"]
                 ],
                 "required": ["query"]
             ]
@@ -508,9 +507,9 @@ final class ToolEngine {
 
         case "web_search":
             let query = (args["query"] as? String) ?? ""
-            let maxRes = max(1, min(15, (args["max_results"] as? Int) ?? 8))
-            let reqEngine = ((args["engine"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let engine = reqEngine.isEmpty ? config.contextOpt.searchEngine : reqEngine
+            let maxRes = max(1, min(15, (args["max_results"] as? Int) ?? 6))
+            let configured = config.contextOpt.searchEngine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let engine = configured.isEmpty ? "auto" : configured
             return await webSearch(query: query, engine: engine, maxResults: maxRes)
 
         case "browser_navigate":
@@ -771,164 +770,253 @@ final class ToolEngine {
             return ExecutionOutcome(output: "错误：搜索关键词不能为空。", isError: true)
         }
 
+        // Respect explicit user selection; only cascade across engines in "auto" mode.
         let order: [String]
         switch engine {
-        case "baidu": order = ["baidu", "bing"]
-        case "google": order = ["google", "bing"]
-        case "duckduckgo": order = ["duckduckgo", "bing"]
-        case "bing": order = ["bing", "baidu"]
-        default: order = ["bing", "baidu", "duckduckgo"]
+        case "bing", "baidu", "google", "duckduckgo":
+            order = [engine]
+        default:
+            order = ["bing", "baidu", "duckduckgo"]
         }
 
         var errors: [String] = []
         for eng in order {
             do {
-                let hits: [SearchHit]
-                switch eng {
-                case "bing": hits = try await searchBing(query: q, maxResults: maxResults)
-                case "baidu": hits = try await searchBaidu(query: q, maxResults: maxResults)
-                case "google": hits = try await searchGoogle(query: q, maxResults: maxResults)
-                default: hits = try await searchDuckDuckGo(query: q, maxResults: maxResults)
-                }
-                if !hits.isEmpty {
-                    let formatted = hits.prefix(maxResults).enumerated().map { idx, h -> String in
+                let outcome = try await runSingleSearchEngine(eng, query: q, maxResults: maxResults)
+                if !outcome.hits.isEmpty {
+                    let formatted = outcome.hits.prefix(maxResults).enumerated().map { idx, h -> String in
                         let snip = h.snippet.isEmpty ? "" : "\n   摘要: \(h.snippet)"
                         return "\(idx + 1). \(h.title)\n   链接: \(h.url)\(snip)"
                     }.joined(separator: "\n\n")
-                    return ExecutionOutcome(output: "【搜索引擎: \(eng.uppercased()) · 共 \(min(hits.count, maxResults)) 条】\n\n\(formatted)", isError: false)
+                    let displayName: String
+                    switch eng {
+                    case "baidu": displayName = "百度 Baidu"
+                    case "google": displayName = "谷歌 Google"
+                    case "duckduckgo": displayName = "DuckDuckGo"
+                    default: displayName = "必应 Bing"
+                    }
+                    return ExecutionOutcome(output: "【搜索引擎: \(displayName) · 共 \(min(outcome.hits.count, maxResults)) 条】\n\n\(formatted)", isError: false)
                 }
-                errors.append("\(eng): 无解析结果")
+                errors.append("\(eng): \(outcome.reason ?? "无解析结果")")
             } catch {
                 errors.append("\(eng): \(error.localizedDescription)")
             }
         }
 
+        let fallbackUrl = buildSearchURL(base: "https://cn.bing.com/search", params: [("q", q)])?.absoluteString ?? "https://cn.bing.com"
         return ExecutionOutcome(
-            output: "搜索未解析到结果（\(errors.joined(separator: "；"))）。可改用 browser_navigate 打开 https://cn.bing.com/search?q=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q) 查看。",
+            output: "搜索未获取到有效结果（\(errors.joined(separator: "；"))）。建议切换其他搜索引擎，或用 browser_navigate 打开 \(fallbackUrl) 查看。",
             isError: false
         )
     }
 
-    private func searchBing(query: String, maxResults: Int) async throws -> [SearchHit] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return [] }
-        let endpoints = [
-            "https://cn.bing.com/search?q=\(encoded)&count=\(maxResults + 4)",
-            "https://www.bing.com/search?q=\(encoded)&count=\(maxResults + 4)"
-        ]
-        for ep in endpoints {
-            guard let url = URL(string: ep) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 15)
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+    private func runSingleSearchEngine(_ engine: String, query: String, maxResults: Int) async throws -> (hits: [SearchHit], reason: String?) {
+        switch engine {
+        case "bing":
+            return try await searchBing(query: query, maxResults: maxResults)
+        case "baidu":
+            return try await searchBaidu(query: query, maxResults: maxResults)
+        case "google":
+            return try await searchGoogle(query: query, maxResults: maxResults)
+        default:
+            return try await searchDuckDuckGo(query: query, maxResults: maxResults)
+        }
+    }
+
+    private func buildSearchURL(base: String, params: [(String, String)]) -> URL? {
+        guard var comps = URLComponents(string: base) else { return nil }
+        comps.queryItems = params.map { URLQueryItem(name: $0.0, value: $0.1) }
+        return comps.url
+    }
+
+    /// Rejects anti-bot poisoned search pages (e.g. Bing returning unrelated cached queries like QQ邮箱/DeepSeek).
+    private func areHitsRelevant(_ hits: [SearchHit], query: String) -> Bool {
+        guard !hits.isEmpty else { return false }
+        let keywords = extractSearchKeywords(query)
+        guard !keywords.isEmpty else { return true }
+        let matchedCount = hits.filter { hit in
+            let hay = "\(hit.title) \(hit.snippet) \(hit.url)".lowercased()
+            return keywords.contains { hay.contains($0) }
+        }.count
+        return matchedCount > 0
+    }
+
+    private func extractSearchKeywords(_ query: String) -> [String] {
+        var cleaned = query.lowercased()
+        for stop in ["是什么", "什么是", "怎么样", "怎么", "如何", "为什么", "请问", "帮我", "查一下", "查查", "查询", "一下", "什么", "吗", "呢", "的", "了", "？", "?", "！", "!", "，", ",", "。", "."] {
+            cleaned = cleaned.replacingOccurrences(of: stop, with: " ")
+        }
+
+        var tokens: [String] = []
+        // 1. Alphanumeric words (e.g. iphone, 17, pro, max, pm)
+        if let asciiRegex = try? NSRegularExpression(pattern: "[a-z0-9]{2,}", options: []) {
+            let ns = cleaned as NSString
+            for m in asciiRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                tokens.append(ns.substring(with: m.range))
+            }
+        }
+        // 2. CJK runs -> 2-char bigrams (or single CJK run if 2+ chars)
+        if let cjkRegex = try? NSRegularExpression(pattern: "[\\u4e00-\\u9fff]{2,}", options: []) {
+            let ns = cleaned as NSString
+            for m in cjkRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                let run = ns.substring(with: m.range)
+                let chars = Array(run)
+                if chars.count <= 4 {
+                    tokens.append(run)
+                }
+                if chars.count >= 2 {
+                    for i in 0..<(chars.count - 1) {
+                        tokens.append(String(chars[i...i+1]))
+                    }
+                }
+            }
+        }
+        return Array(Set(tokens))
+    }
+
+    /// Unwraps Bing click-tracking redirect URLs (`bing.com/ck/a?...&u=a1<base64url>`).
+    private func unwrapBingRedirectURL(_ raw: String) -> String {
+        guard raw.contains("bing.com/ck/a"),
+              let comps = URLComponents(string: raw),
+              let uVal = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+              uVal.hasPrefix("a1") else {
+            return raw
+        }
+        var b64 = String(uVal.dropFirst(2))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        if let data = Data(base64Encoded: b64),
+           let decoded = String(data: data, encoding: .utf8),
+           decoded.hasPrefix("http") {
+            return decoded
+        }
+        return raw
+    }
+
+    private func searchBing(query: String, maxResults: Int) async throws -> (hits: [SearchHit], reason: String?) {
+        // 1. Primary: Real Safari WKWebView on cn.bing.com (avoids plain-HTTP anti-bot honeypot results)
+        if let webURL = buildSearchURL(base: "https://cn.bing.com/search", params: [("q", query), ("ensearch", "0")]) {
+            let webRes = await HeadlessSearchEngine.shared.search(url: webURL, engine: "bing", maxResults: maxResults)
+            let hits = webRes.items.map {
+                SearchHit(title: Self.decodeHTMLEntities($0.title), url: unwrapBingRedirectURL($0.url), snippet: Self.decodeHTMLEntities($0.snippet))
+            }
+            if !hits.isEmpty && areHitsRelevant(hits, query: query) {
+                return (hits, nil)
+            }
+            if let blocked = webRes.blockedReason {
+                // Fall through to RSS before failing
+                _ = blocked
+            }
+        }
+
+        // 2. Fallback: Bing RSS XML endpoint (clean, lightweight, no HTML honeypot)
+        let rssEndpoints = [
+            buildSearchURL(base: "https://cn.bing.com/search", params: [("format", "rss"), ("q", query)]),
+            buildSearchURL(base: "https://www.bing.com/search", params: [("format", "rss"), ("q", query)])
+        ].compactMap { $0 }
+
+        for rssURL in rssEndpoints {
+            var req = URLRequest(url: rssURL, timeoutInterval: 12)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
             guard let (data, _) = try? await URLSession.shared.data(for: req),
-                  let html = String(data: data, encoding: .utf8) else { continue }
-
-            let blockPattern = #"<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)</li>"#
-            guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) else { continue }
-            let linkRegex = try? NSRegularExpression(pattern: #"<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#, options: [.caseInsensitive])
-            let snipRegex = try? NSRegularExpression(pattern: #"<p[^>]*>([\s\S]*?)</p>"#, options: [.caseInsensitive])
-
-            let ns = html as NSString
-            let blocks = blockRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+                  let xml = String(data: data, encoding: .utf8) else { continue }
+            let itemRegex = try? NSRegularExpression(pattern: #"<item>([\s\S]*?)</item>"#, options: [.caseInsensitive])
+            let titleRegex = try? NSRegularExpression(pattern: #"<title>([\s\S]*?)</title>"#, options: [.caseInsensitive])
+            let linkRegex = try? NSRegularExpression(pattern: #"<link>([\s\S]*?)</link>"#, options: [.caseInsensitive])
+            let descRegex = try? NSRegularExpression(pattern: #"<description>([\s\S]*?)</description>"#, options: [.caseInsensitive])
+            let ns = xml as NSString
+            let items = itemRegex?.matches(in: xml, range: NSRange(location: 0, length: ns.length)) ?? []
             var hits: [SearchHit] = []
-            for b in blocks {
-                let inner = ns.substring(with: b.range(at: 1))
+            for item in items {
+                let inner = ns.substring(with: item.range(at: 1))
                 let ins = inner as NSString
-                guard let lm = linkRegex?.firstMatch(in: inner, range: NSRange(location: 0, length: ins.length)) else { continue }
-                let href = ins.substring(with: lm.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
-                let title = Self.stripHTMLTags(ins.substring(with: lm.range(at: 2)))
-                var snippet = ""
-                if let sm = snipRegex?.firstMatch(in: inner, range: NSRange(location: 0, length: ins.length)) {
-                    snippet = Self.stripHTMLTags(ins.substring(with: sm.range(at: 1)))
-                }
-                if !title.isEmpty && href.hasPrefix("http") {
-                    hits.append(SearchHit(title: title, url: href, snippet: String(snippet.prefix(240))))
+                let fullR = NSRange(location: 0, length: ins.length)
+                guard let tm = titleRegex?.firstMatch(in: inner, range: fullR),
+                      let lm = linkRegex?.firstMatch(in: inner, range: fullR) else { continue }
+                let title = Self.stripHTMLTags(ins.substring(with: tm.range(at: 1)))
+                let link = unwrapBingRedirectURL(Self.decodeHTMLEntities(ins.substring(with: lm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)))
+                let desc = descRegex?.firstMatch(in: inner, range: fullR).map { Self.stripHTMLTags(ins.substring(with: $0.range(at: 1))) } ?? ""
+                if !title.isEmpty && link.hasPrefix("http") {
+                    hits.append(SearchHit(title: title, url: link, snippet: String(desc.prefix(240))))
                 }
                 if hits.count >= maxResults { break }
             }
-            if !hits.isEmpty { return hits }
+            if !hits.isEmpty && areHitsRelevant(hits, query: query) {
+                return (hits, nil)
+            }
         }
-        return []
+        return ([], "必应未返回与关键词匹配的有效结果（可能触发了反爬限制）")
     }
 
-    private func searchBaidu(query: String, maxResults: Int) async throws -> [SearchHit] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://www.baidu.com/s?wd=\(encoded)&rn=\(maxResults + 4)") else { return [] }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-        req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
-        let (data, _) = try await URLSession.shared.data(for: req)
-        let html = String(data: data, encoding: .utf8) ?? ""
-
-        let h3Regex = try? NSRegularExpression(pattern: #"<h3[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>[\s\S]*?</h3>"#, options: [.caseInsensitive])
-        let ns = html as NSString
-        let matches = h3Regex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
-        var hits: [SearchHit] = []
-        for m in matches {
-            let href = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
-            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
-            guard !title.isEmpty, href.hasPrefix("http") else { continue }
-            // Grab trailing nearby text as snippet
-            let afterStart = m.range.location + m.range.length
-            let afterLen = min(700, max(0, ns.length - afterStart))
-            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
-            hits.append(SearchHit(title: title, url: href, snippet: String(tail.prefix(200))))
-            if hits.count >= maxResults { break }
+    private func searchBaidu(query: String, maxResults: Int) async throws -> (hits: [SearchHit], reason: String?) {
+        // Real Safari WKWebView on mobile Baidu (m.baidu.com works cleanly in WebKit with iPhone UA)
+        guard let webURL = buildSearchURL(base: "https://m.baidu.com/s", params: [("word", query)]) else {
+            return ([], "无效的百度搜索地址")
         }
-        return hits
+        let webRes = await HeadlessSearchEngine.shared.search(url: webURL, engine: "baidu", maxResults: maxResults)
+        let hits = webRes.items.map {
+            SearchHit(title: Self.decodeHTMLEntities($0.title), url: $0.url, snippet: Self.decodeHTMLEntities($0.snippet))
+        }
+        if !hits.isEmpty {
+            return (hits, nil)
+        }
+        return ([], webRes.blockedReason ?? "百度未解析到结果")
     }
 
-    private func searchGoogle(query: String, maxResults: Int) async throws -> [SearchHit] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://www.google.com/search?q=\(encoded)&hl=zh-CN&gbv=1&num=\(maxResults + 4)") else { return [] }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36", forHTTPHeaderField: "User-Agent")
-        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        let (data, _) = try await URLSession.shared.data(for: req)
-        let html = String(data: data, encoding: .utf8) ?? ""
-
-        let linkRegex = try? NSRegularExpression(pattern: #"<a[^>]*href="/url\?q=(https?[^"&]+)[^"]*"[^>]*>([\s\S]*?)</a>"#, options: [.caseInsensitive])
-        let ns = html as NSString
-        let matches = linkRegex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
-        var hits: [SearchHit] = []
-        var seen = Set<String>()
-        for m in matches {
-            let rawHref = ns.substring(with: m.range(at: 1))
-            let decodedHref = rawHref.removingPercentEncoding ?? rawHref
-            if decodedHref.contains("google.com/") || seen.contains(decodedHref) { continue }
-            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
-            if title.count < 3 { continue }
-            seen.insert(decodedHref)
-            let afterStart = m.range.location + m.range.length
-            let afterLen = min(600, max(0, ns.length - afterStart))
-            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
-            hits.append(SearchHit(title: title, url: decodedHref, snippet: String(tail.prefix(200))))
-            if hits.count >= maxResults { break }
+    private func searchGoogle(query: String, maxResults: Int) async throws -> (hits: [SearchHit], reason: String?) {
+        // Real Safari WKWebView on Google Search (Google now requires JS for search results)
+        guard let webURL = buildSearchURL(base: "https://www.google.com/search", params: [("q", query), ("hl", "zh-CN")]) else {
+            return ([], "无效的谷歌搜索地址")
         }
-        return hits
+        let webRes = await HeadlessSearchEngine.shared.search(url: webURL, engine: "google", maxResults: maxResults)
+        let hits = webRes.items.map {
+            SearchHit(title: Self.decodeHTMLEntities($0.title), url: $0.url, snippet: Self.decodeHTMLEntities($0.snippet))
+        }
+        if !hits.isEmpty {
+            return (hits, nil)
+        }
+        return ([], webRes.blockedReason ?? "谷歌无法访问或未解析到结果（需确认网络可直连 Google）")
     }
 
-    private func searchDuckDuckGo(query: String, maxResults: Int) async throws -> [SearchHit] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else { return [] }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: req)
-        let html = String(data: data, encoding: .utf8) ?? ""
-        let pattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
-        let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-        let ns = html as NSString
-        let matches = regex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
-        var hits: [SearchHit] = []
-        for m in matches.prefix(maxResults) {
-            let link = ns.substring(with: m.range(at: 1))
-            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
-            let afterStart = m.range.location + m.range.length
-            let afterLen = min(600, max(0, ns.length - afterStart))
-            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
-            hits.append(SearchHit(title: title, url: link, snippet: String(tail.prefix(200))))
+    private func searchDuckDuckGo(query: String, maxResults: Int) async throws -> (hits: [SearchHit], reason: String?) {
+        if let url = buildSearchURL(base: "https://html.duckduckgo.com/html/", params: [("q", query)]) {
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let html = String(data: data, encoding: .utf8) {
+                let pattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
+                let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+                let ns = html as NSString
+                let matches = regex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
+                var hits: [SearchHit] = []
+                for m in matches.prefix(maxResults) {
+                    let link = Self.decodeHTMLEntities(ns.substring(with: m.range(at: 1)))
+                    let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
+                    let afterStart = m.range.location + m.range.length
+                    let afterLen = min(600, max(0, ns.length - afterStart))
+                    let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
+                    if !title.isEmpty && link.hasPrefix("http") {
+                        hits.append(SearchHit(title: title, url: link, snippet: String(tail.prefix(220))))
+                    }
+                }
+                if !hits.isEmpty && areHitsRelevant(hits, query: query) {
+                    return (hits, nil)
+                }
+            }
         }
-        return hits
+
+        if let webURL = buildSearchURL(base: "https://duckduckgo.com/", params: [("q", query), ("ia", "web")]) {
+            let webRes = await HeadlessSearchEngine.shared.search(url: webURL, engine: "duckduckgo", maxResults: maxResults)
+            let hits = webRes.items.map {
+                SearchHit(title: Self.decodeHTMLEntities($0.title), url: $0.url, snippet: Self.decodeHTMLEntities($0.snippet))
+            }
+            if !hits.isEmpty { return (hits, nil) }
+            return ([], webRes.blockedReason ?? "DuckDuckGo 无法访问或无结果")
+        }
+        return ([], "DuckDuckGo 无法访问")
     }
 
     // MARK: - Image Generation
@@ -1033,13 +1121,52 @@ final class ToolEngine {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func decodeHTMLEntities(_ input: String) -> String {
-        input.replacingOccurrences(of: "&nbsp;", with: " ")
+    static func decodeHTMLEntities(_ input: String) -> String {
+        var s = input
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&ensp;", with: " ")
+            .replacingOccurrences(of: "&emsp;", with: " ")
+            .replacingOccurrences(of: "&thinsp;", with: " ")
+            .replacingOccurrences(of: "&middot;", with: "·")
+            .replacingOccurrences(of: "&bull;", with: "•")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&lsquo;", with: "‘")
+            .replacingOccurrences(of: "&rsquo;", with: "’")
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&apos;", with: "'")
+
+        // Decode decimal numeric entities like &#0183; -> ·
+        if let decRegex = try? NSRegularExpression(pattern: #"&#(\d+);"#, options: []) {
+            let matches = decRegex.matches(in: s, range: NSRange(location: 0, length: s.utf16.count)).reversed()
+            for m in matches {
+                if let fullR = Range(m.range, in: s),
+                   let numR = Range(m.range(at: 1), in: s),
+                   let code = UInt32(s[numR]),
+                   let scalar = UnicodeScalar(code) {
+                    s.replaceSubrange(fullR, with: String(scalar))
+                }
+            }
+        }
+        // Decode hex numeric entities like &#x00b7; -> ·
+        if let hexRegex = try? NSRegularExpression(pattern: #"&#x([0-9a-fA-F]+);"#, options: []) {
+            let matches = hexRegex.matches(in: s, range: NSRange(location: 0, length: s.utf16.count)).reversed()
+            for m in matches {
+                if let fullR = Range(m.range, in: s),
+                   let numR = Range(m.range(at: 1), in: s),
+                   let code = UInt32(s[numR], radix: 16),
+                   let scalar = UnicodeScalar(code) {
+                    s.replaceSubrange(fullR, with: String(scalar))
+                }
+            }
+        }
+        return s
     }
 }

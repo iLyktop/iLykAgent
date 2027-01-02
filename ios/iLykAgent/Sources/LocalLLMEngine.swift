@@ -325,14 +325,19 @@ final class LocalLLMEngine: ObservableObject {
         let box = self.workerBox
         box.isCancelled = false
         let eff = effectiveConfig(for: modelFile, userConfig: userConfig)
+        let isGemma4 = Self.isGemma4Model(model: model)
         var sysParts: [String] = [systemPrompt]
         switch thinkingLevel {
         case "off":
-            sysParts.append("/no_think\n请直接给出最终回答，不要输出冗长的思考过程。")
+            if !isGemma4 {
+                sysParts.append("/no_think\n请直接给出最终回答，不要输出思考过程。")
+            } else {
+                sysParts.append("请直接给出最终回答，不要输出思考过程。")
+            }
         case "low":
-            sysParts.append("思考深度：低。简短思考后尽快作答。")
+            sysParts.append("请简短思考核心要点后尽快作答。")
         case "high":
-            sysParts.append("思考深度：高。请在回答或调用工具前进行充分、严谨的分步推理。")
+            sysParts.append("请在作答或调用工具前进行充分、严谨的分步推理。")
         default:
             break
         }
@@ -351,7 +356,7 @@ final class LocalLLMEngine: ObservableObject {
                     llama_memory_clear(mem, true)
                 }
 
-                let prompt = Self.formatPrompt(model: model, pairs: chatPairs)
+                let prompt = Self.formatPrompt(model: model, pairs: chatPairs, thinkingLevel: thinkingLevel)
                 guard let vocab = llama_model_get_vocab(model) else {
                     cont.resume(throwing: NSError(domain: "LocalLLM", code: 4, userInfo: [NSLocalizedDescriptionKey: "无法读取词表"]))
                     return
@@ -489,6 +494,16 @@ final class LocalLLMEngine: ObservableObject {
     }
 
     // MARK: - Prompt & Tokenization Helpers
+    private static func isGemma4Model(model: OpaquePointer) -> Bool {
+        if let tmplPtr = llama_model_chat_template(model, nil) {
+            let tmpl = String(cString: tmplPtr)
+            if tmpl.contains("<|turn>") || tmpl.contains("<|think|>") {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func buildChatPairs(systemPrompt: String, messages: [ChatMessage]) -> [(role: String, content: String)] {
         var pairs: [(String, String)] = []
         if !systemPrompt.isEmpty {
@@ -510,10 +525,18 @@ final class LocalLLMEngine: ObservableObject {
                     }.joined(separator: "\n")
                     txt = txt.isEmpty ? callsStr : "\(txt)\n\(callsStr)"
                 }
-                pairs.append(("assistant", txt))
+                if !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pairs.append(("assistant", txt))
+                }
             case "tool":
                 let name = m.toolName ?? "tool"
-                pairs.append(("user", "<tool_response name=\"\(name)\">\n\(m.content)\n</tool_response>"))
+                let toolMsg = """
+                <tool_response name="\(name)">
+                \(m.content)
+                </tool_response>
+                请根据上述工具结果继续回答用户问题：若信息已足够请直接用清晰中文总结；若需查看正文详情可挑 1 个最相关链接调用 fetch_url。不要输出空白。
+                """
+                pairs.append(("user", toolMsg))
             default:
                 break
             }
@@ -521,7 +544,32 @@ final class LocalLLMEngine: ObservableObject {
         return pairs
     }
 
-    private static func formatPrompt(model: OpaquePointer, pairs: [(role: String, content: String)]) -> String {
+    private static func formatPrompt(model: OpaquePointer, pairs: [(role: String, content: String)], thinkingLevel: String) -> String {
+        // Native Gemma 4 chat template with explicit <|think|> toggle so Gemma 4 properly activates/disables <|channel>thought...<channel|>
+        if isGemma4Model(model: model) {
+            var s = ""
+            let enableThink = thinkingLevel != "off"
+            var injectedThink = false
+            for p in pairs {
+                switch p.role {
+                case "system":
+                    let prefix = enableThink ? "<|think|>\n" : ""
+                    s += "<|turn>system\n\(prefix)\(p.content)<turn|>\n"
+                    injectedThink = true
+                case "assistant":
+                    s += "<|turn>model\n\(p.content)<turn|>\n"
+                default:
+                    if !injectedThink && enableThink {
+                        s += "<|turn>system\n<|think|><turn|>\n"
+                        injectedThink = true
+                    }
+                    s += "<|turn>user\n\(p.content)<turn|>\n"
+                }
+            }
+            s += "<|turn>model\n"
+            return s
+        }
+
         let tmplPtr = llama_model_chat_template(model, nil)
         var cStrings: [UnsafeMutablePointer<CChar>] = []
         var cMsgs: [llama_chat_message] = []
@@ -618,16 +666,21 @@ final class LocalLLMEngine: ObservableObject {
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
             let ns = clean as NSString
             let matches = regex.matches(in: clean, range: NSRange(location: 0, length: ns.length))
+            // Only strip ranges that actually decoded into a valid tool call so failed parses never vanish into an empty bubble
+            var matchedRangesToRemove: [NSRange] = []
             for m in matches {
                 if m.numberOfRanges > 1 {
                     let jsonStr = ns.substring(with: m.range(at: 1))
                     if let call = decodeToolCallJSON(jsonStr) {
                         calls.append(call)
+                        matchedRangesToRemove.append(m.range)
                     }
                 }
             }
-            if !matches.isEmpty {
-                clean = regex.stringByReplacingMatches(in: clean, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+            for r in matchedRangesToRemove.reversed() {
+                if let swiftRange = Range(r, in: clean) {
+                    clean.removeSubrange(swiftRange)
+                }
             }
         }
 
@@ -639,21 +692,34 @@ final class LocalLLMEngine: ObservableObject {
     }
 
     private static func decodeToolCallJSON(_ raw: String) -> RawToolCall? {
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let name = obj["name"] as? String, !name.isEmpty else {
-            return nil
+        let candidates = [
+            raw,
+            raw
+                .replacingOccurrences(of: "“", with: "\"")
+                .replacingOccurrences(of: "”", with: "\"")
+                .replacingOccurrences(of: "‘", with: "'")
+                .replacingOccurrences(of: "’", with: "'")
+                .replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+        ]
+
+        for cand in candidates {
+            guard let data = cand.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = obj["name"] as? String, !name.isEmpty else {
+                continue
+            }
+            let argsObj = obj["arguments"] ?? obj["parameters"] ?? [String: Any]()
+            let argsJson: String
+            if let s = argsObj as? String {
+                argsJson = s
+            } else if let d = try? JSONSerialization.data(withJSONObject: argsObj),
+                      let s = String(data: d, encoding: .utf8) {
+                argsJson = s
+            } else {
+                argsJson = "{}"
+            }
+            return RawToolCall(id: "local_\(UUID().uuidString.prefix(8))", name: name, argumentsJson: argsJson)
         }
-        let argsObj = obj["arguments"] ?? obj["parameters"] ?? [String: Any]()
-        let argsJson: String
-        if let s = argsObj as? String {
-            argsJson = s
-        } else if let d = try? JSONSerialization.data(withJSONObject: argsObj),
-                  let s = String(data: d, encoding: .utf8) {
-            argsJson = s
-        } else {
-            argsJson = "{}"
-        }
-        return RawToolCall(id: "local_\(UUID().uuidString.prefix(8))", name: name, argumentsJson: argsJson)
+        return nil
     }
 }
