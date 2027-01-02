@@ -72,6 +72,7 @@ final class LocalLLMEngine: ObservableObject {
     @Published var loadedModelName: String? = nil
     @Published var loadedModelDesc: String = ""
     @Published var loadedContextLength: Int = 0
+    @Published var loadedVisionName: String? = nil
     @Published var isLoadingModel: Bool = false
     @Published var lastTokensPerSec: Double = 0
     @Published var lastPromptTokens: Int = 0
@@ -80,8 +81,11 @@ final class LocalLLMEngine: ObservableObject {
 
     private var modelPtr: OpaquePointer? = nil
     private var ctxPtr: OpaquePointer? = nil
+    private var mtmdPtr: OpaquePointer? = nil
     private var activeScopedURL: URL? = nil
+    private var activeMmprojScopedURL: URL? = nil
     private var loadedConfigHash: String = ""
+    private var loadedMmprojHash: String = ""
     private let workerBox = LlamaWorkerBox()
     private let workerQueue = DispatchQueue(label: "top.ilyk.iLykAgent.llama", qos: .userInitiated)
     private var memObserver: NSObjectProtocol?
@@ -276,24 +280,122 @@ final class LocalLLMEngine: ObservableObject {
         }
     }
 
+    func unloadVision() {
+        let v = mtmdPtr
+        let scoped = activeMmprojScopedURL
+        mtmdPtr = nil
+        activeMmprojScopedURL = nil
+        loadedVisionName = nil
+        loadedMmprojHash = ""
+        if v != nil || scoped != nil {
+            workerQueue.async {
+                if let v = v { mtmd_free(v) }
+                if let scoped = scoped {
+                    DispatchQueue.main.async {
+                        scoped.stopAccessingSecurityScopedResource()
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.refreshMemory()
+            }
+        }
+    }
+
+    func loadVisionProjector(mmprojFile: LocalModelFile, userConfig: LocalLLMConfig) async throws {
+        guard let model = modelPtr else {
+            throw NSError(domain: "LocalLLM", code: 10, userInfo: [NSLocalizedDescriptionKey: "请先加载主语言模型后再加载视觉投影文件"])
+        }
+        let hash = "\(loadedModelName ?? "")|\(mmprojFile.fileName)|\(userConfig.visionUseGPU)|\(userConfig.flashAttention)|\(userConfig.visionMaxImageTokens)|\(userConfig.threads)"
+        if mtmdPtr != nil && loadedMmprojHash == hash {
+            refreshMemory()
+            return
+        }
+
+        unloadVision()
+
+        var targetURL = mmprojFile.url
+        if let bm = mmprojFile.bookmarkData {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                targetURL = resolved
+            }
+        }
+        var didStartScope = false
+        if mmprojFile.isExternalReference {
+            didStartScope = targetURL.startAccessingSecurityScopedResource()
+        }
+
+        let path = targetURL.path
+        let nThreads = userConfig.threads > 0 ? Int32(userConfig.threads) : Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        let useGPU = userConfig.visionUseGPU
+        let flashAttn = userConfig.flashAttention
+        let maxImgTok = userConfig.visionMaxImageTokens
+
+        do {
+            let newMtmd: OpaquePointer = try await withCheckedThrowingContinuation { cont in
+                workerQueue.async {
+                    guard let mctx = Self.createMtmdContext(
+                        mmprojPath: path,
+                        model: model,
+                        useGPU: useGPU,
+                        nThreads: nThreads,
+                        flashAttention: flashAttn,
+                        maxImageTokens: maxImgTok
+                    ) else {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 11, userInfo: [NSLocalizedDescriptionKey: "视觉模型 \(mmprojFile.fileName) 加载失败：请确认该 mmproj 与当前主模型同架构（如均为 Gemma 4 E2B），且内存足够"]))
+                        return
+                    }
+                    if !mtmd_support_vision(mctx) {
+                        mtmd_free(mctx)
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 12, userInfo: [NSLocalizedDescriptionKey: "\(mmprojFile.fileName) 不包含视觉编码器"]))
+                        return
+                    }
+                    cont.resume(returning: mctx)
+                }
+            }
+
+            self.mtmdPtr = newMtmd
+            self.activeMmprojScopedURL = didStartScope ? targetURL : nil
+            self.loadedVisionName = mmprojFile.fileName
+            self.loadedMmprojHash = hash
+            self.refreshMemory()
+        } catch {
+            if didStartScope { targetURL.stopAccessingSecurityScopedResource() }
+            throw error
+        }
+    }
+
     func unload() {
         workerBox.isCancelled = true
+        let v = mtmdPtr
         let m = modelPtr
         let c = ctxPtr
         let scopedURL = activeScopedURL
+        let mmprojScoped = activeMmprojScopedURL
+        mtmdPtr = nil
         modelPtr = nil
         ctxPtr = nil
         activeScopedURL = nil
+        activeMmprojScopedURL = nil
         loadedModelName = nil
         loadedModelDesc = ""
         loadedContextLength = 0
+        loadedVisionName = nil
         loadedConfigHash = ""
+        loadedMmprojHash = ""
         workerQueue.async {
+            if let v = v { mtmd_free(v) }
             if let c = c { llama_free(c) }
             if let m = m { llama_model_free(m) }
             if let scopedURL = scopedURL {
                 DispatchQueue.main.async {
                     scopedURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            if let mmprojScoped = mmprojScoped {
+                DispatchQueue.main.async {
+                    mmprojScoped.stopAccessingSecurityScopedResource()
                 }
             }
         }
@@ -309,6 +411,7 @@ final class LocalLLMEngine: ObservableObject {
 
     func streamGenerate(
         modelFile: LocalModelFile,
+        mmprojFile: LocalModelFile? = nil,
         messages: [ChatMessage],
         systemPrompt: String,
         enableTools: Bool,
@@ -325,6 +428,14 @@ final class LocalLLMEngine: ObservableObject {
         let box = self.workerBox
         box.isCancelled = false
         let eff = effectiveConfig(for: modelFile, userConfig: userConfig)
+        let visionMode = userConfig.visionMode
+
+        if visionMode == "off" {
+            if mtmdPtr != nil { unloadVision() }
+        }
+
+        let hasActiveVisionFile = (visionMode != "off" && mmprojFile != nil)
+        let mediaMarker = String(cString: mtmd_default_marker())
         let isGemma4 = Self.isGemma4Model(model: model)
         var sysParts: [String] = [systemPrompt]
         switch thinkingLevel {
@@ -346,12 +457,58 @@ final class LocalLLMEngine: ObservableObject {
         }
         let fullSystem = sysParts.joined(separator: "\n\n")
 
-        let chatPairs = Self.buildChatPairs(systemPrompt: fullSystem, messages: messages)
+        let built = Self.buildChatPairsAndImages(
+            systemPrompt: fullSystem,
+            messages: messages,
+            allowVision: hasActiveVisionFile,
+            mediaMarker: mediaMarker,
+            maxImageEdge: userConfig.visionMaxImageEdge
+        )
+        let chatPairs = built.pairs
+        let imageBlobs = built.images
         let maxPredict = max(64, eff.maxPredictTokens)
         let nBatch = max(64, eff.batchSize)
+        let nThreads = eff.threads > 0 ? Int32(eff.threads) : Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
+
+        // If vision is always_on and an mmproj is configured, load/reuse persistent mtmd context now
+        var persistentMtmd: OpaquePointer? = nil
+        var onDemandMmprojPath: String? = nil
+        var onDemandScopedURL: URL? = nil
+
+        if !imageBlobs.isEmpty, let mmFile = mmprojFile, visionMode != "off" {
+            if visionMode == "always_on" {
+                try await loadVisionProjector(mmprojFile: mmFile, userConfig: userConfig)
+                persistentMtmd = self.mtmdPtr
+            } else {
+                // on_demand: resolve path now, load inside workerQueue, and free immediately after encoding!
+                var targetURL = mmFile.url
+                if let bm = mmFile.bookmarkData {
+                    var stale = false
+                    if let resolved = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                        targetURL = resolved
+                    }
+                }
+                if mmFile.isExternalReference, targetURL.startAccessingSecurityScopedResource() {
+                    onDemandScopedURL = targetURL
+                }
+                onDemandMmprojPath = targetURL.path
+            }
+        }
+
+        let visionUseGPU = userConfig.visionUseGPU
+        let visionFlashAttn = eff.flashAttention
+        let visionMaxTokens = userConfig.visionMaxImageTokens
 
         return try await withCheckedThrowingContinuation { cont in
             workerQueue.async { [weak self] in
+                defer {
+                    if let scoped = onDemandScopedURL {
+                        DispatchQueue.main.async {
+                            scoped.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                }
+
                 if let mem = llama_get_memory(ctx) {
                     llama_memory_clear(mem, true)
                 }
@@ -361,20 +518,7 @@ final class LocalLLMEngine: ObservableObject {
                     cont.resume(throwing: NSError(domain: "LocalLLM", code: 4, userInfo: [NSLocalizedDescriptionKey: "无法读取词表"]))
                     return
                 }
-
-                var tokens = Self.tokenize(vocab: vocab, text: prompt)
                 let ctxLimit = Int(llama_n_ctx(ctx))
-                let maxPromptTokens = max(128, ctxLimit - min(maxPredict, ctxLimit / 3))
-                if tokens.count > maxPromptTokens {
-                    let headKeep = min(384, maxPromptTokens / 3)
-                    let tailKeep = maxPromptTokens - headKeep
-                    tokens = Array(tokens.prefix(headKeep)) + Array(tokens.suffix(tailKeep))
-                }
-
-                let promptCount = tokens.count
-                Task { @MainActor in
-                    self?.lastPromptTokens = promptCount
-                }
 
                 guard let batch = llama_batch_ext_init(ctx) else {
                     cont.resume(throwing: NSError(domain: "LocalLLM", code: 5, userInfo: [NSLocalizedDescriptionKey: "初始化批处理失败"]))
@@ -382,29 +526,159 @@ final class LocalLLMEngine: ObservableObject {
                 }
                 defer { llama_batch_ext_free(batch) }
 
-                // Prefill prompt in chunks of nBatch
-                var offset = 0
-                while offset < tokens.count {
-                    if box.isCancelled {
-                        cont.resume(throwing: CancellationError())
+                var curPos = 0
+
+                if !imageBlobs.isEmpty && (persistentMtmd != nil || onDemandMmprojPath != nil) {
+                    // Multimodal Prefill via libmtmd
+                    var tempMtmd: OpaquePointer? = nil
+                    let activeMtmd: OpaquePointer
+                    if let p = persistentMtmd {
+                        activeMtmd = p
+                    } else if let path = onDemandMmprojPath {
+                        Task { @MainActor in
+                            self?.statusNote = "按需加载视觉编码器处理图片..."
+                        }
+                        guard let created = Self.createMtmdContext(
+                            mmprojPath: path,
+                            model: model,
+                            useGPU: visionUseGPU,
+                            nThreads: nThreads,
+                            flashAttention: visionFlashAttn,
+                            maxImageTokens: visionMaxTokens
+                        ) else {
+                            cont.resume(throwing: NSError(domain: "LocalLLM", code: 13, userInfo: [NSLocalizedDescriptionKey: "视觉模型加载失败：请确认 mmproj 与当前主模型同架构，且内存充足（建议调小上下文或换 Q8_0 视觉版）"]))
+                            return
+                        }
+                        tempMtmd = created
+                        activeMtmd = created
+                    } else {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 14, userInfo: [NSLocalizedDescriptionKey: "视觉模块未就绪"]))
                         return
                     }
-                    let end = min(offset + nBatch, tokens.count)
-                    llama_batch_ext_clear(batch)
-                    for i in offset..<end {
-                        let idx = llama_batch_ext_add_token(batch, 0, tokens[i])
-                        var pos = llama_pos(i)
-                        llama_batch_ext_set_pos(batch, idx, &pos)
-                        if i == tokens.count - 1 {
-                            llama_batch_ext_set_output_logits(batch, idx, true)
+
+                    // Ensure on-demand mtmd context is ALWAYS freed immediately after encoding
+                    var freedTemp = false
+                    func releaseTempMtmdIfNeeded() {
+                        if !freedTemp, let t = tempMtmd {
+                            mtmd_free(t)
+                            freedTemp = true
+                            Task { @MainActor in
+                                self?.refreshMemory()
+                            }
                         }
                     }
-                    let rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)
-                    if rc != 0 {
-                        cont.resume(throwing: NSError(domain: "LocalLLM", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "Prefill 推理失败 (code=\(rc))"]))
+                    defer { releaseTempMtmdIfNeeded() }
+
+                    let helperOpt = mtmd_helper_init_opt_default()
+                    var bitmaps: [OpaquePointer?] = []
+                    defer {
+                        for bmp in bitmaps {
+                            if let b = bmp { mtmd_bitmap_free(b) }
+                        }
+                    }
+
+                    for imgData in imageBlobs {
+                        let wrapper: mtmd_helper_bitmap_wrapper = imgData.withUnsafeBytes { rawBuf in
+                            let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                            return mtmd_helper_bitmap_init_from_buf(activeMtmd, ptr, imgData.count, false, helperOpt)
+                        }
+                        guard let bmp = wrapper.bitmap else {
+                            cont.resume(throwing: NSError(domain: "LocalLLM", code: 15, userInfo: [NSLocalizedDescriptionKey: "图片解码失败，请换一张 JPG/PNG 图片重试"]))
+                            return
+                        }
+                        bitmaps.append(bmp)
+                    }
+
+                    guard let chunks = mtmd_input_chunks_init() else {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 16, userInfo: [NSLocalizedDescriptionKey: "初始化多模态分块失败"]))
                         return
                     }
-                    offset = end
+                    defer { mtmd_input_chunks_free(chunks) }
+
+                    let tokRc: Int32 = prompt.withCString { cPrompt in
+                        var inpText = mtmd_input_text(
+                            text: cPrompt,
+                            text_len: strlen(cPrompt),
+                            add_special: true,
+                            parse_special: true
+                        )
+                        return bitmaps.withUnsafeBufferPointer { bmpBuf in
+                            mtmd_tokenize(activeMtmd, chunks, &inpText, bmpBuf.baseAddress, bmpBuf.count)
+                        }
+                    }
+                    if tokRc != 0 {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: Int(tokRc), userInfo: [NSLocalizedDescriptionKey: "多模态分词失败 (code=\(tokRc))"]))
+                        return
+                    }
+
+                    let totalTok = Int(mtmd_helper_get_n_tokens(chunks))
+                    Task { @MainActor in
+                        self?.lastPromptTokens = totalTok
+                        self?.statusNote = "Metal 视觉编码中（\(imageBlobs.count) 张图 · \(totalTok) tok）..."
+                    }
+                    if totalTok >= ctxLimit - 32 {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: 17, userInfo: [NSLocalizedDescriptionKey: "图片+对话共 \(totalTok) tokens 超出当前上下文 \(ctxLimit)，请调大上下文或在「本地视觉」降低单图 Token 上限"]))
+                        return
+                    }
+
+                    var newNPast: llama_pos = 0
+                    let evalRc = mtmd_helper_eval_chunks(
+                        activeMtmd,
+                        ctx,
+                        chunks,
+                        0,
+                        0,
+                        Int32(nBatch),
+                        true,
+                        &newNPast
+                    )
+                    if evalRc != 0 {
+                        cont.resume(throwing: NSError(domain: "LocalLLM", code: Int(evalRc), userInfo: [NSLocalizedDescriptionKey: "视觉编码推理失败 (code=\(evalRc))，若内存紧张可尝试关闭视觉 GPU 加速或调小上下文"]))
+                        return
+                    }
+                    curPos = Int(newNPast)
+
+                    // Free on-demand vision encoder BEFORE text token generation starts!
+                    releaseTempMtmdIfNeeded()
+                } else {
+                    // Fast Pure-Text Prefill (zero vision memory overhead)
+                    var tokens = Self.tokenize(vocab: vocab, text: prompt)
+                    let maxPromptTokens = max(128, ctxLimit - min(maxPredict, ctxLimit / 3))
+                    if tokens.count > maxPromptTokens {
+                        let headKeep = min(384, maxPromptTokens / 3)
+                        let tailKeep = maxPromptTokens - headKeep
+                        tokens = Array(tokens.prefix(headKeep)) + Array(tokens.suffix(tailKeep))
+                    }
+
+                    let promptCount = tokens.count
+                    Task { @MainActor in
+                        self?.lastPromptTokens = promptCount
+                    }
+
+                    var offset = 0
+                    while offset < tokens.count {
+                        if box.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                            return
+                        }
+                        let end = min(offset + nBatch, tokens.count)
+                        llama_batch_ext_clear(batch)
+                        for i in offset..<end {
+                            let idx = llama_batch_ext_add_token(batch, 0, tokens[i])
+                            var pos = llama_pos(i)
+                            llama_batch_ext_set_pos(batch, idx, &pos)
+                            if i == tokens.count - 1 {
+                                llama_batch_ext_set_output_logits(batch, idx, true)
+                            }
+                        }
+                        let rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)
+                        if rc != 0 {
+                            cont.resume(throwing: NSError(domain: "LocalLLM", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "Prefill 推理失败 (code=\(rc))"]))
+                            return
+                        }
+                        offset = end
+                    }
+                    curPos = tokens.count
                 }
 
                 // Setup sampler chain
@@ -432,7 +706,6 @@ final class LocalLLMEngine: ObservableObject {
 
                 var outputBytes = Data()
                 var generated = 0
-                var curPos = tokens.count
                 let genStart = Date()
                 var lastEmit = Date.distantPast
 
@@ -479,6 +752,7 @@ final class LocalLLMEngine: ObservableObject {
 
                 Task { @MainActor in
                     self?.lastTokensPerSec = finalTps
+                    self?.statusNote = "已就绪：\(modelFile.fileName)（ctx=\(ctxLimit)）"
                     self?.refreshMemory()
                     onDelta(parsed.cleanText, "", finalTps)
                 }
@@ -493,7 +767,28 @@ final class LocalLLMEngine: ObservableObject {
         }
     }
 
-    // MARK: - Prompt & Tokenization Helpers
+    // MARK: - Multimodal & Prompt Helpers
+    private static func createMtmdContext(
+        mmprojPath: String,
+        model: OpaquePointer,
+        useGPU: Bool,
+        nThreads: Int32,
+        flashAttention: Bool,
+        maxImageTokens: Int
+    ) -> OpaquePointer? {
+        var mparams = mtmd_context_params_default()
+        mparams.use_gpu = useGPU
+        mparams.n_threads = nThreads
+        mparams.flash_attn_type = flashAttention ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
+        mparams.warmup = false
+        if maxImageTokens > 0 {
+            mparams.image_max_tokens = Int32(maxImageTokens)
+        }
+        return mmprojPath.withCString { cPath in
+            mtmd_init_from_file(cPath, model, mparams)
+        }
+    }
+
     private static func isGemma4Model(model: OpaquePointer) -> Bool {
         if let tmplPtr = llama_model_chat_template(model, nil) {
             let tmpl = String(cString: tmplPtr)
@@ -504,17 +799,87 @@ final class LocalLLMEngine: ObservableObject {
         return false
     }
 
-    private static func buildChatPairs(systemPrompt: String, messages: [ChatMessage]) -> [(role: String, content: String)] {
+    private static func decodeImageAttachment(_ att: AttachmentItem, maxEdge: Int) -> Data? {
+        guard att.kind == "image" else { return nil }
+        var rawData: Data? = nil
+        if let dataUrl = att.dataUrl {
+            if let commaIdx = dataUrl.firstIndex(of: ","), dataUrl.hasPrefix("data:") {
+                let b64 = String(dataUrl[dataUrl.index(after: commaIdx)...])
+                rawData = Data(base64Encoded: b64)
+            } else if dataUrl.hasPrefix("file://"), let url = URL(string: dataUrl) {
+                rawData = try? Data(contentsOf: url)
+            }
+        }
+        guard let data = rawData else { return nil }
+        guard maxEdge > 0, let ui = UIImage(data: data) else { return data }
+        let w = ui.size.width * ui.scale
+        let h = ui.size.height * ui.scale
+        let longest = max(w, h)
+        guard longest > CGFloat(maxEdge) else {
+            return ui.jpegData(compressionQuality: 0.88) ?? data
+        }
+        let ratio = CGFloat(maxEdge) / longest
+        let newSize = CGSize(width: max(32, floor(w * ratio)), height: max(32, floor(h * ratio)))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: fmt)
+        let resized = renderer.image { _ in
+            ui.draw(in: CGRect(origin: .zero, size: newSize))
+        }
+        return resized.jpegData(compressionQuality: 0.86) ?? data
+    }
+
+    private static func buildChatPairsAndImages(
+        systemPrompt: String,
+        messages: [ChatMessage],
+        allowVision: Bool,
+        mediaMarker: String,
+        maxImageEdge: Int
+    ) -> (pairs: [(role: String, content: String)], images: [Data]) {
         var pairs: [(String, String)] = []
         if !systemPrompt.isEmpty {
             pairs.append(("system", systemPrompt))
         }
+
+        // Only embed the most recent 4 images across conversation history to keep mobile memory safe
+        var keptImageKeys = Set<String>()
+        if allowVision {
+            var collected: [String] = []
+            for m in messages where m.role == "user" {
+                for att in m.attachments where att.kind == "image" {
+                    collected.append("\(m.id):\(att.id)")
+                }
+            }
+            for k in collected.suffix(4) {
+                keptImageKeys.insert(k)
+            }
+        }
+
+        var orderedImages: [Data] = []
         for m in messages {
             switch m.role {
             case "user":
                 var txt = m.content
+                var imgMarkers: [String] = []
                 for att in m.attachments {
-                    if let t = att.text { txt += "\n\n[附件 \(att.name)]:\n\(t)" }
+                    if att.kind == "image" {
+                        let key = "\(m.id):\(att.id)"
+                        if allowVision && keptImageKeys.contains(key),
+                           let imgData = decodeImageAttachment(att, maxEdge: maxImageEdge) {
+                            orderedImages.append(imgData)
+                            imgMarkers.append(mediaMarker)
+                        } else if !allowVision {
+                            txt += "\n\n[用户附带了图片「\(att.name)」，但当前未开启本地视觉模块或未找到配套 mmproj.gguf。请在回复中提醒用户到「本地 GGUF → 视觉识图」开启并放入对应 mmproj 文件。]"
+                        } else {
+                            txt += "\n\n[较早的历史图片：\(att.name)]"
+                        }
+                    } else if let t = att.text {
+                        txt += "\n\n[附件 \(att.name)]:\n\(t)"
+                    }
+                }
+                if !imgMarkers.isEmpty {
+                    let prefix = imgMarkers.joined(separator: "\n")
+                    txt = txt.isEmpty ? "\(prefix)\n请描述这张图片的内容。" : "\(prefix)\n\(txt)"
                 }
                 pairs.append(("user", txt))
             case "assistant":
@@ -541,7 +906,7 @@ final class LocalLLMEngine: ObservableObject {
                 break
             }
         }
-        return pairs
+        return (pairs, orderedImages)
     }
 
     private static func formatPrompt(model: OpaquePointer, pairs: [(role: String, content: String)], thinkingLevel: String) -> String {

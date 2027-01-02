@@ -9,6 +9,7 @@ final class AgentViewModel: ObservableObject {
     @Published var conversations: [Conversation]
     @Published var memories: [MemoryEntry]
     @Published var localModels: [LocalModelFile] = []
+    @Published var localVisionProjectors: [LocalModelFile] = []
     @Published var activeConversationId: String?
 
     @Published var draftInput: String = ""
@@ -40,7 +41,9 @@ final class AgentViewModel: ObservableObject {
         self.projects = storage.loadProjects()
         self.conversations = storage.loadConversations()
         self.memories = storage.loadMemories()
-        self.localModels = storage.listLocalModels()
+        let allLocal = storage.listLocalModels()
+        self.localModels = allLocal.filter { !$0.isVisionProjector }
+        self.localVisionProjectors = allLocal.filter { $0.isVisionProjector }
 
         if !self.projects.contains(where: { $0.id == config.activeProjectId }) {
             self.config.activeProjectId = self.projects.first?.id ?? "default"
@@ -51,7 +54,40 @@ final class AgentViewModel: ObservableObject {
     }
 
     func refreshLocalModels() {
-        localModels = StorageManager.shared.listLocalModels()
+        let allLocal = StorageManager.shared.listLocalModels()
+        localModels = allLocal.filter { !$0.isVisionProjector }
+        localVisionProjectors = allLocal.filter { $0.isVisionProjector }
+    }
+
+    /// Resolves the active mmproj vision projector for a main GGUF model (manual selection or best name match).
+    func resolvedMmprojFile(for mainModel: LocalModelFile) -> LocalModelFile? {
+        guard !localVisionProjectors.isEmpty else { return nil }
+        let manual = config.localLLM.selectedMmprojFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty, let exact = localVisionProjectors.first(where: { $0.fileName == manual }) {
+            return exact
+        }
+        // Auto-match by overlapping model family/size tokens (e.g., gemma, 4, e2b)
+        let mainTokens = Set(
+            mainModel.fileName.lowercased()
+                .replacingOccurrences(of: ".gguf", with: "")
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 2 && !["gguf", "q4", "q5", "q6", "q8", "bf16", "f16", "km", "ks", "xl", "ud", "qat"].contains($0) }
+        )
+        var best: LocalModelFile? = nil
+        var bestScore = 0
+        for p in localVisionProjectors {
+            let pLower = p.fileName.lowercased()
+            let score = mainTokens.filter { pLower.contains($0) }.count
+            if score > bestScore {
+                bestScore = score
+                best = p
+            }
+        }
+        if let matched = best, bestScore > 0 {
+            return matched
+        }
+        // If there is only a single mmproj file in models/, use it automatically
+        return localVisionProjectors.count == 1 ? localVisionProjectors.first : localVisionProjectors.first
     }
 
     var activeProject: ProjectItem {
@@ -545,8 +581,12 @@ final class AgentViewModel: ObservableObject {
                 do {
                     let result: StreamResult
                     if let modelFile = localModelFile {
+                        let mmprojFile: LocalModelFile? = (currentConfig.localLLM.visionMode != "off")
+                            ? self?.resolvedMmprojFile(for: modelFile)
+                            : nil
                         result = try await LocalLLMEngine.shared.streamGenerate(
                             modelFile: modelFile,
+                            mmprojFile: mmprojFile,
                             messages: prepared.messages,
                             systemPrompt: finalSystemPrompt,
                             enableTools: currentConfig.enableTools,

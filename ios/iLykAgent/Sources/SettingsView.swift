@@ -282,7 +282,7 @@ struct MoreSettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("iOS v1.2.1 (SwiftUI + llama.cpp Metal)")
+                        Text("iOS v1.3.0 (SwiftUI + llama.cpp Metal + Vision)")
                             .foregroundColor(palette.textMuted)
                     }
                     Button {

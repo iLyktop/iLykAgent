@@ -422,9 +422,17 @@ struct ChatView: View {
         }
     }
 
+    private var visionShortLabel: String {
+        switch vm.config.localLLM.visionMode {
+        case "on_demand": return "视觉: 按需"
+        case "always_on": return "视觉: 常驻"
+        default: return "视觉: 关"
+        }
+    }
+
     private var inputBar: some View {
         VStack(spacing: 6) {
-            // Compact 1-tap quick controls: Thinking level, Search engine, Tools switch
+            // Compact 1-tap quick controls: Thinking level, Search engine, Tools switch, Local Vision
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Menu {
@@ -464,6 +472,42 @@ struct ChatView: View {
                         .background(palette.surfaceVariant)
                         .foregroundColor(palette.textSecondary)
                         .clipShape(Capsule())
+                    }
+
+                    if vm.isUsingLocalModel {
+                        Menu {
+                            Button("关闭视觉（0 内存占用）") {
+                                vm.config.localLLM.visionMode = "off"
+                                LocalLLMEngine.shared.unloadVision()
+                                vm.saveConfig()
+                            }
+                            Button("按需加载（推荐·编完即释放）") {
+                                vm.config.localLLM.visionMode = "on_demand"
+                                LocalLLMEngine.shared.unloadVision()
+                                vm.saveConfig()
+                            }
+                            Button("常驻内存（连发图最快）") {
+                                vm.config.localLLM.visionMode = "always_on"
+                                vm.saveConfig()
+                            }
+                            Divider()
+                            Button("管理 mmproj 视觉文件...") {
+                                closeKeyboard()
+                                vm.activeSheet = .localModels
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: vm.config.localLLM.visionMode == "off" ? "eye.slash" : "eye")
+                                    .font(.system(size: 10.5))
+                                Text(visionShortLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(vm.config.localLLM.visionMode == "off" ? palette.surfaceVariant : palette.accentSoft)
+                            .foregroundColor(vm.config.localLLM.visionMode == "off" ? palette.textMuted : palette.accent)
+                            .clipShape(Capsule())
+                        }
                     }
 
                     Button {

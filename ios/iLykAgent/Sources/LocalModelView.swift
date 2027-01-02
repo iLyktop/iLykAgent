@@ -175,6 +175,7 @@ struct LocalModelView: View {
                 }
                 memorySection
                 modelsListSection
+                visionSection
                 memoryTuningSection
                 contextCompressionSection
             }
@@ -346,7 +347,7 @@ struct LocalModelView: View {
                     Button {
                         vm.refreshLocalModels()
                         engine.refreshMemory()
-                        alertMessage = "已扫描 models 目录，发现 \(vm.localModels.count) 个 .gguf 模型。"
+                        alertMessage = "已扫描 models 目录：发现 \(vm.localModels.count) 个主模型、\(vm.localVisionProjectors.count) 个视觉投影 (mmproj) 文件。"
                     } label: {
                         Label("扫描 models", systemImage: "arrow.clockwise")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -525,6 +526,119 @@ struct LocalModelView: View {
             openURL(url)
         } else if let fallback = URL(string: "shareddocuments://") {
             openURL(fallback)
+        }
+    }
+
+    // MARK: - Section 2.5: Local Multimodal Vision (mmproj)
+    private var visionSection: some View {
+        Section {
+            Picker("本地识图模式", selection: $vm.config.localLLM.visionMode) {
+                Text("关闭（0 内存占用）").tag("off")
+                Text("按需加载（推荐·编完即释放）").tag("on_demand")
+                Text("常驻内存（连发图最快）").tag("always_on")
+            }
+            .onChange(of: vm.config.localLLM.visionMode) { newVal in
+                if newVal != "always_on" {
+                    engine.unloadVision()
+                }
+                vm.saveConfig()
+            }
+
+            if vm.localVisionProjectors.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("尚未在 models 目录检测到视觉投影文件（mmproj*.gguf）。")
+                        .font(.caption)
+                        .foregroundColor(palette.textSecondary)
+                    Text("将与主模型同架构的 mmproj*.gguf（例如 Gemma 4 E2B 的 mmproj-gemma-4-E2B-it-Q8_0.gguf 或 vision-Q8_0.gguf）放入「文件 → 我的 iPhone → iLykAgent → models」后点「扫描 models」即可。量化精度可与主模型混搭。")
+                        .font(.caption2)
+                        .foregroundColor(palette.textMuted)
+                }
+                .padding(.vertical, 2)
+            } else {
+                Picker("视觉投影文件 (mmproj)", selection: $vm.config.localLLM.selectedMmprojFile) {
+                    Text("自动匹配当前主模型").tag("")
+                    ForEach(vm.localVisionProjectors) { proj in
+                        Text("\(proj.fileName) (\(proj.sizeDisplay))").tag(proj.fileName)
+                    }
+                }
+                .onChange(of: vm.config.localLLM.selectedMmprojFile) { _ in
+                    engine.unloadVision()
+                    vm.saveConfig()
+                }
+
+                ForEach(vm.localVisionProjectors) { proj in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "eye.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(palette.accent)
+                                Text(proj.fileName)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            HStack(spacing: 6) {
+                                Text(proj.sizeDisplay)
+                                    .font(.caption2)
+                                    .foregroundColor(palette.textMuted)
+                                if engine.loadedVisionName == proj.fileName {
+                                    Text("视觉已常驻内存")
+                                        .font(.caption2)
+                                        .foregroundColor(palette.ok)
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            if engine.loadedVisionName == proj.fileName { engine.unloadVision() }
+                            StorageManager.shared.deleteLocalModel(proj)
+                            if vm.config.localLLM.selectedMmprojFile == proj.fileName {
+                                vm.config.localLLM.selectedMmprojFile = ""
+                                vm.saveConfig()
+                            }
+                            vm.refreshLocalModels()
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+            if vm.config.localLLM.visionMode != "off" {
+                Toggle("视觉编码器使用 Metal GPU 加速", isOn: $vm.config.localLLM.visionUseGPU)
+                    .onChange(of: vm.config.localLLM.visionUseGPU) { _ in vm.saveConfig() }
+
+                Picker("单图最大视觉 Token", selection: $vm.config.localLLM.visionMaxImageTokens) {
+                    Text("256 tok（最省内存）").tag(256)
+                    Text("512 tok（推荐平衡）").tag(512)
+                    Text("1024 tok（高细节）").tag(1024)
+                    Text("模型默认").tag(0)
+                }
+                .onChange(of: vm.config.localLLM.visionMaxImageTokens) { _ in vm.saveConfig() }
+
+                Picker("发送前图片缩放上限", selection: $vm.config.localLLM.visionMaxImageEdge) {
+                    Text("512 px（极速）").tag(512)
+                    Text("768 px").tag(768)
+                    Text("896 px（Gemma 4 推荐）").tag(896)
+                    Text("1024 px（高清）").tag(1024)
+                    Text("不缩放（原图）").tag(0)
+                }
+                .onChange(of: vm.config.localLLM.visionMaxImageEdge) { _ in vm.saveConfig() }
+            }
+
+            if engine.loadedVisionName != nil {
+                Button(role: .destructive) {
+                    engine.unloadVision()
+                } label: {
+                    Label("仅卸载视觉模块释放内存（保留主模型）", systemImage: "eye.slash")
+                }
+            }
+        } header: {
+            Text("本地视觉识图 · mmproj (\(vm.localVisionProjectors.count))")
+        } footer: {
+            Text("「按需加载」模式下：平时纯文本聊天完全不占视觉内存；只有发图时才临时加载 mmproj，图片编码完成立刻释放，6GB 机型也能稳跑。")
         }
     }
 

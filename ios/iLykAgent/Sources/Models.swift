@@ -68,6 +68,12 @@ struct LocalLLMConfig: Codable, Equatable {
     var repeatPenalty: Double = 1.08
     var maxPredictTokens: Int = 1024
     var autoUnloadOnMemoryWarning: Bool = true
+    // Multimodal Vision (mmproj) — optional & memory-safe
+    var visionMode: String = "off"         // off | on_demand | always_on
+    var selectedMmprojFile: String = ""    // "" = auto-match best mmproj*.gguf in models/
+    var visionUseGPU: Bool = true          // Metal GPU acceleration for vision encoder
+    var visionMaxImageTokens: Int = 512    // 0 = model default, 256 | 512 | 1024
+    var visionMaxImageEdge: Int = 896      // 0 = original, 512 | 768 | 896 | 1024
 
     init() {}
 
@@ -86,6 +92,11 @@ struct LocalLLMConfig: Codable, Equatable {
         repeatPenalty = (try? c.decode(Double.self, forKey: .repeatPenalty)) ?? 1.08
         maxPredictTokens = (try? c.decode(Int.self, forKey: .maxPredictTokens)) ?? 1024
         autoUnloadOnMemoryWarning = (try? c.decode(Bool.self, forKey: .autoUnloadOnMemoryWarning)) ?? true
+        visionMode = (try? c.decode(String.self, forKey: .visionMode)) ?? "off"
+        selectedMmprojFile = (try? c.decode(String.self, forKey: .selectedMmprojFile)) ?? ""
+        visionUseGPU = (try? c.decode(Bool.self, forKey: .visionUseGPU)) ?? true
+        visionMaxImageTokens = (try? c.decode(Int.self, forKey: .visionMaxImageTokens)) ?? 512
+        visionMaxImageEdge = (try? c.decode(Int.self, forKey: .visionMaxImageEdge)) ?? 896
     }
 }
 
@@ -127,6 +138,11 @@ struct LocalModelFile: Identifiable, Equatable {
     var sizeBytes: Int64
     var isExternalReference: Bool = false
     var bookmarkData: Data? = nil
+
+    var isVisionProjector: Bool {
+        let lower = fileName.lowercased()
+        return lower.contains("mmproj") || lower.contains("projector")
+    }
 
     var sizeMB: Double { Double(sizeBytes) / (1024.0 * 1024.0) }
     var sizeDisplay: String {
