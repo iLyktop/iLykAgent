@@ -178,6 +178,7 @@ struct LocalModelView: View {
                 memoryTuningSection
                 contextCompressionSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("本地 GGUF 模型与内存优化")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

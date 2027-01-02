@@ -264,7 +264,7 @@ struct MoreSettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("iOS v1.1.2 (SwiftUI + llama.cpp Metal)")
+                        Text("iOS v1.1.3 (SwiftUI + llama.cpp Metal)")
                             .foregroundColor(palette.textMuted)
                     }
                     Button {
@@ -291,6 +291,7 @@ struct MoreSettingsView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("更多设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

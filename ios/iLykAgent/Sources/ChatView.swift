@@ -83,6 +83,7 @@ struct ChatView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Button {
+                closeKeyboard()
                 withAnimation(.easeInOut(duration: 0.22)) { vm.showSidebar.toggle() }
             } label: {
                 Image(systemName: "line.3.horizontal")
@@ -125,8 +126,8 @@ struct ChatView: View {
                     }
                 }
                 Divider()
-                Button("导入/管理本地 GGUF 模型...") { vm.activeSheet = .localModels }
-                Button("管理云端 API 模型...") { vm.activeSheet = .models }
+                Button("导入/管理本地 GGUF 模型...") { closeKeyboard(); vm.activeSheet = .localModels }
+                Button("管理云端 API 模型...") { closeKeyboard(); vm.activeSheet = .models }
             } label: {
                 HStack(spacing: 4) {
                     if vm.isUsingLocalModel {
@@ -150,19 +151,19 @@ struct ChatView: View {
 
             Spacer()
 
-            Button { vm.activeSheet = .localModels } label: {
+            Button { closeKeyboard(); vm.activeSheet = .localModels } label: {
                 Image(systemName: "memorychip")
                     .font(.system(size: 16))
                     .foregroundColor(vm.isUsingLocalModel ? palette.ok : palette.textSecondary)
                     .padding(5)
             }
-            Button { vm.activeSheet = .browser } label: {
+            Button { closeKeyboard(); vm.activeSheet = .browser } label: {
                 Image(systemName: "globe")
                     .font(.system(size: 16))
                     .foregroundColor(palette.textSecondary)
                     .padding(5)
             }
-            Button { vm.createNewConversation() } label: {
+            Button { closeKeyboard(); vm.createNewConversation() } label: {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 16))
                     .foregroundColor(palette.accent)
@@ -172,6 +173,8 @@ struct ChatView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(palette.surface)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { closeKeyboard() })
         .overlay(Divider().background(palette.border), alignment: .bottom)
     }
 
@@ -189,6 +192,7 @@ struct ChatView: View {
                                 .foregroundColor(palette.textSecondary)
                             Spacer()
                             Button {
+                                closeKeyboard()
                                 Task {
                                     let res = await vm.compressActiveConversationNow()
                                     vm.statusBanner = res
@@ -221,6 +225,9 @@ struct ChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded { closeKeyboard() })
             .onChange(of: conv.messages.last?.content) { _ in
                 if let lastId = conv.messages.last(where: { $0.role != "tool" })?.id {
                     proxy.scrollTo(lastId, anchor: .bottom)
@@ -291,7 +298,7 @@ struct ChatView: View {
                 .padding(.top, 6)
 
                 HStack(spacing: 10) {
-                    Button { vm.activeSheet = .localModels } label: {
+                    Button { closeKeyboard(); vm.activeSheet = .localModels } label: {
                         Label("本地 GGUF 模型", systemImage: "memorychip")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 14)
@@ -300,7 +307,7 @@ struct ChatView: View {
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                     }
-                    Button { vm.activeSheet = .models } label: {
+                    Button { closeKeyboard(); vm.activeSheet = .models } label: {
                         Label("配置云端 API", systemImage: "cpu")
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 14)
@@ -315,6 +322,9 @@ struct ChatView: View {
             }
             .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { closeKeyboard() })
     }
 
     private func suggestionChip(_ text: String) -> some View {
@@ -379,7 +389,7 @@ struct ChatView: View {
                         .padding(8)
                 }
 
-                Button { showFileImporter = true } label: {
+                Button { closeKeyboard(); showFileImporter = true } label: {
                     Image(systemName: "paperclip")
                         .font(.system(size: 18))
                         .foregroundColor(palette.textSecondary)
@@ -387,12 +397,24 @@ struct ChatView: View {
                 }
 
                 TextField("给 iLykAgent 发消息...", text: $vm.draftInput, axis: .vertical)
+                    .focused($isInputFocused)
                     .font(.system(size: 15))
                     .lineLimit(1...5)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .background(palette.surfaceVariant)
                     .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Spacer()
+                            Button {
+                                closeKeyboard()
+                            } label: {
+                                Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                        }
+                    }
 
                 if vm.isRunning {
                     Button { vm.stopGeneration() } label: {
@@ -401,7 +423,10 @@ struct ChatView: View {
                             .foregroundColor(palette.danger)
                     }
                 } else {
-                    Button { vm.sendMessage() } label: {
+                    Button {
+                        closeKeyboard()
+                        vm.sendMessage()
+                    } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 30))
                             .foregroundColor(vm.draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && vm.pendingAttachments.isEmpty ? palette.textMuted.opacity(0.45) : palette.accent)

@@ -73,6 +73,7 @@ struct EnvironmentView: View {
                 .background(palette.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             Button {
+                dismissKeyboard()
                 let res = ToolEngine.shared.runJavaScript(code: jsInput, projectId: vm.config.activeProjectId)
                 jsOutput = res.output
             } label: {
@@ -93,6 +94,7 @@ struct EnvironmentView: View {
             }
             .background(palette.codeBg)
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            .onTapGesture { dismissKeyboard() }
         }
         .padding()
     }
@@ -106,6 +108,7 @@ struct EnvironmentView: View {
                 .background(palette.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             Button {
+                dismissKeyboard()
                 let res = ToolEngine.shared.runSQLite(sql: sqlInput, dbName: "workspace.db", projectId: vm.config.activeProjectId)
                 sqlOutput = res.output
             } label: {
@@ -126,6 +129,7 @@ struct EnvironmentView: View {
             }
             .background(palette.codeBg)
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            .onTapGesture { dismissKeyboard() }
         }
         .padding()
     }
