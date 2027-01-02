@@ -96,7 +96,9 @@ struct ContextOptConfig: Codable, Equatable {
     var cloudContextBudget: Int = 32000     // estimated token budget for cloud compression
     var compressThresholdRatio: Double = 0.72
     var keepRecentMessages: Int = 6
-    var toolOutputMaxChars: Int = 1800
+    var toolOutputMaxChars: Int = 2400      // 0 = unlimited
+    var fetchMaxChars: Int = 6000           // 0 = unlimited
+    var searchEngine: String = "bing"       // auto | bing | baidu | google | duckduckgo
     var foldOldToolOutputs: Bool = true
     var useLocalModelForTitle: Bool = false
 
@@ -110,7 +112,9 @@ struct ContextOptConfig: Codable, Equatable {
         cloudContextBudget = (try? c.decode(Int.self, forKey: .cloudContextBudget)) ?? 32000
         compressThresholdRatio = (try? c.decode(Double.self, forKey: .compressThresholdRatio)) ?? 0.72
         keepRecentMessages = (try? c.decode(Int.self, forKey: .keepRecentMessages)) ?? 6
-        toolOutputMaxChars = (try? c.decode(Int.self, forKey: .toolOutputMaxChars)) ?? 1800
+        toolOutputMaxChars = (try? c.decode(Int.self, forKey: .toolOutputMaxChars)) ?? 2400
+        fetchMaxChars = (try? c.decode(Int.self, forKey: .fetchMaxChars)) ?? 6000
+        searchEngine = (try? c.decode(String.self, forKey: .searchEngine)) ?? "bing"
         foldOldToolOutputs = (try? c.decode(Bool.self, forKey: .foldOldToolOutputs)) ?? true
         useLocalModelForTitle = (try? c.decode(Bool.self, forKey: .useLocalModelForTitle)) ?? false
     }
@@ -186,6 +190,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var role: String // user | assistant | tool
     var content: String = ""
     var thinking: String?
+    var thinkingDurationSec: Double? = nil
     var attachments: [AttachmentItem] = []
     var toolCalls: [ToolCallRecord] = []
     var toolCallId: String?

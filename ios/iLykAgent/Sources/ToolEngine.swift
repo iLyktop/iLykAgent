@@ -130,23 +130,26 @@ final class ToolEngine {
         ),
         ToolSpec(
             name: "fetch_url",
-            description: "通过 HTTP/HTTPS 抓取网页或 API 内容。",
+            description: "通过 HTTP/HTTPS 抓取网页正文或 API 内容。支持 offset 分段读取超长网页。",
             parametersSchema: [
                 "type": "object",
                 "properties": [
                     "url": ["type": "string", "description": "目标 URL"],
-                    "strip_html": ["type": "boolean", "description": "是否提取纯文本，默认 true"]
+                    "strip_html": ["type": "boolean", "description": "是否智能提取正文纯文本，默认 true"],
+                    "offset": ["type": "integer", "description": "可选起始字符偏移（用于翻页继续读长网页），默认 0"],
+                    "max_chars": ["type": "integer", "description": "可选本次最大返回字符数，默认跟随用户设置"]
                 ],
                 "required": ["url"]
             ]
         ),
         ToolSpec(
             name: "web_search",
-            description: "使用搜索引擎查询实时信息，返回标题、摘要和链接。",
+            description: "使用搜索引擎（必应 Bing / 百度 Baidu / 谷歌 Google / DuckDuckGo）搜索实时网页信息，返回标题、摘要和链接。",
             parametersSchema: [
                 "type": "object",
                 "properties": [
                     "query": ["type": "string", "description": "搜索关键词"],
+                    "engine": ["type": "string", "description": "可选搜索引擎：bing | baidu | google | duckduckgo | auto，留空使用默认设置"],
                     "max_results": ["type": "integer", "description": "最多返回条数，默认 8"]
                 ],
                 "required": ["query"]
@@ -272,7 +275,7 @@ final class ToolEngine {
     ]
 
     static let compactToolNames: Set<String> = [
-        "list_files", "read_file", "write_file", "run_js", "run_sql", "fetch_url", "browser_navigate"
+        "web_search", "fetch_url", "browser_navigate", "list_files", "read_file", "write_file", "run_js", "run_sql"
     ]
 
     static func specs(forMode mode: String) -> [ToolSpec] {
@@ -307,6 +310,7 @@ final class ToolEngine {
     }
 
     static func truncateOutput(_ raw: String, maxChars: Int) -> String {
+        if maxChars <= 0 { return raw }
         let limit = max(200, maxChars)
         guard raw.count > limit else { return raw }
         let headLen = Int(Double(limit) * 0.72)
@@ -314,7 +318,7 @@ final class ToolEngine {
         let head = String(raw.prefix(headLen))
         let tail = String(raw.suffix(tailLen))
         let omitted = raw.count - headLen - tailLen
-        return "\(head)\n\n...[已截断 \(omitted) 字符以节省上下文]...\n\n\(tail)"
+        return "\(head)\n\n...[已截断 \(omitted) 字符以节省上下文（共 \(raw.count) 字）]...\n\n\(tail)"
     }
 
     static func openAIToolsPayload() -> [[String: Any]] {
@@ -498,12 +502,16 @@ final class ToolEngine {
                 return ExecutionOutcome(output: "错误：无效 URL。", isError: true)
             }
             let strip = (args["strip_html"] as? Bool) ?? true
-            return await fetchURL(url: url, stripHTML: strip)
+            let offset = max(0, (args["offset"] as? Int) ?? 0)
+            let reqMax = (args["max_chars"] as? Int) ?? config.contextOpt.fetchMaxChars
+            return await fetchURL(url: url, stripHTML: strip, offset: offset, maxChars: reqMax)
 
         case "web_search":
             let query = (args["query"] as? String) ?? ""
             let maxRes = max(1, min(15, (args["max_results"] as? Int) ?? 8))
-            return await webSearch(query: query, maxResults: maxRes)
+            let reqEngine = ((args["engine"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let engine = reqEngine.isEmpty ? config.contextOpt.searchEngine : reqEngine
+            return await webSearch(query: query, engine: engine, maxResults: maxRes)
 
         case "browser_navigate":
             let url = (args["url"] as? String) ?? ""
@@ -724,52 +732,203 @@ final class ToolEngine {
         }
     }
 
-    // MARK: - Fetch URL & Web Search
-    private func fetchURL(url: URL, stripHTML: Bool) async -> ExecutionOutcome {
+    // MARK: - Fetch URL & Multi-Engine Web Search
+    private func fetchURL(url: URL, stripHTML: Bool, offset: Int, maxChars: Int) async -> ExecutionOutcome {
         var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let raw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-            let text = stripHTML ? Self.stripHTMLTags(raw) : raw
-            let trimmed = text.count > 12000 ? String(text.prefix(12000)) + "\n...(已截断)" : text
-            return ExecutionOutcome(output: "HTTP \(code)\n\(trimmed)", isError: code >= 400)
+            let text = stripHTML ? Self.extractReadableText(raw) : raw
+            let totalLen = text.count
+            let startOffset = min(max(0, offset), totalLen)
+            let startIdx = text.index(text.startIndex, offsetBy: startOffset)
+            let remaining = String(text[startIdx...])
+            let body: String
+            if maxChars > 0 && remaining.count > maxChars {
+                let endOffset = startOffset + maxChars
+                body = String(remaining.prefix(maxChars)) + "\n\n...[网页已截断：显示第 \(startOffset)-\(endOffset) / 共 \(totalLen) 字，如需后续可用 offset=\(endOffset) 继续抓取]"
+            } else {
+                body = remaining
+            }
+            return ExecutionOutcome(output: "HTTP \(code)（全文 \(totalLen) 字）\n\(body)", isError: code >= 400)
         } catch {
             return ExecutionOutcome(output: "抓取失败: \(error.localizedDescription)", isError: true)
         }
     }
 
-    private func webSearch(query: String, maxResults: Int) async -> ExecutionOutcome {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else {
-            return ExecutionOutcome(output: "无效的搜索词", isError: true)
+    private struct SearchHit {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    private func webSearch(query: String, engine: String, maxResults: Int) async -> ExecutionOutcome {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            return ExecutionOutcome(output: "错误：搜索关键词不能为空。", isError: true)
         }
-        var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let html = String(data: data, encoding: .utf8) ?? ""
-            let pattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
-            let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-            let range = NSRange(location: 0, length: html.utf16.count)
-            let matches = regex?.matches(in: html, range: range) ?? []
-            var lines: [String] = []
-            for (i, m) in matches.prefix(maxResults).enumerated() {
-                if let hrefRange = Range(m.range(at: 1), in: html),
-                   let titleRange = Range(m.range(at: 2), in: html) {
-                    let link = String(html[hrefRange])
-                    let title = Self.stripHTMLTags(String(html[titleRange]))
-                    lines.append("\(i + 1). \(title)\n   \(link)")
+
+        let order: [String]
+        switch engine {
+        case "baidu": order = ["baidu", "bing"]
+        case "google": order = ["google", "bing"]
+        case "duckduckgo": order = ["duckduckgo", "bing"]
+        case "bing": order = ["bing", "baidu"]
+        default: order = ["bing", "baidu", "duckduckgo"]
+        }
+
+        var errors: [String] = []
+        for eng in order {
+            do {
+                let hits: [SearchHit]
+                switch eng {
+                case "bing": hits = try await searchBing(query: q, maxResults: maxResults)
+                case "baidu": hits = try await searchBaidu(query: q, maxResults: maxResults)
+                case "google": hits = try await searchGoogle(query: q, maxResults: maxResults)
+                default: hits = try await searchDuckDuckGo(query: q, maxResults: maxResults)
                 }
+                if !hits.isEmpty {
+                    let formatted = hits.prefix(maxResults).enumerated().map { idx, h -> String in
+                        let snip = h.snippet.isEmpty ? "" : "\n   摘要: \(h.snippet)"
+                        return "\(idx + 1). \(h.title)\n   链接: \(h.url)\(snip)"
+                    }.joined(separator: "\n\n")
+                    return ExecutionOutcome(output: "【搜索引擎: \(eng.uppercased()) · 共 \(min(hits.count, maxResults)) 条】\n\n\(formatted)", isError: false)
+                }
+                errors.append("\(eng): 无解析结果")
+            } catch {
+                errors.append("\(eng): \(error.localizedDescription)")
             }
-            if lines.isEmpty {
-                return ExecutionOutcome(output: "搜索未解析到结果，可改用 browser_navigate 打开搜索引擎查看。", isError: false)
-            }
-            return ExecutionOutcome(output: lines.joined(separator: "\n\n"), isError: false)
-        } catch {
-            return ExecutionOutcome(output: "搜索失败: \(error.localizedDescription)", isError: true)
         }
+
+        return ExecutionOutcome(
+            output: "搜索未解析到结果（\(errors.joined(separator: "；"))）。可改用 browser_navigate 打开 https://cn.bing.com/search?q=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q) 查看。",
+            isError: false
+        )
+    }
+
+    private func searchBing(query: String, maxResults: Int) async throws -> [SearchHit] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return [] }
+        let endpoints = [
+            "https://cn.bing.com/search?q=\(encoded)&count=\(maxResults + 4)",
+            "https://www.bing.com/search?q=\(encoded)&count=\(maxResults + 4)"
+        ]
+        for ep in endpoints {
+            guard let url = URL(string: ep) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let html = String(data: data, encoding: .utf8) else { continue }
+
+            let blockPattern = #"<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)</li>"#
+            guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) else { continue }
+            let linkRegex = try? NSRegularExpression(pattern: #"<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#, options: [.caseInsensitive])
+            let snipRegex = try? NSRegularExpression(pattern: #"<p[^>]*>([\s\S]*?)</p>"#, options: [.caseInsensitive])
+
+            let ns = html as NSString
+            let blocks = blockRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+            var hits: [SearchHit] = []
+            for b in blocks {
+                let inner = ns.substring(with: b.range(at: 1))
+                let ins = inner as NSString
+                guard let lm = linkRegex?.firstMatch(in: inner, range: NSRange(location: 0, length: ins.length)) else { continue }
+                let href = ins.substring(with: lm.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+                let title = Self.stripHTMLTags(ins.substring(with: lm.range(at: 2)))
+                var snippet = ""
+                if let sm = snipRegex?.firstMatch(in: inner, range: NSRange(location: 0, length: ins.length)) {
+                    snippet = Self.stripHTMLTags(ins.substring(with: sm.range(at: 1)))
+                }
+                if !title.isEmpty && href.hasPrefix("http") {
+                    hits.append(SearchHit(title: title, url: href, snippet: String(snippet.prefix(240))))
+                }
+                if hits.count >= maxResults { break }
+            }
+            if !hits.isEmpty { return hits }
+        }
+        return []
+    }
+
+    private func searchBaidu(query: String, maxResults: Int) async throws -> [SearchHit] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://www.baidu.com/s?wd=\(encoded)&rn=\(maxResults + 4)") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let html = String(data: data, encoding: .utf8) ?? ""
+
+        let h3Regex = try? NSRegularExpression(pattern: #"<h3[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>[\s\S]*?</h3>"#, options: [.caseInsensitive])
+        let ns = html as NSString
+        let matches = h3Regex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
+        var hits: [SearchHit] = []
+        for m in matches {
+            let href = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
+            guard !title.isEmpty, href.hasPrefix("http") else { continue }
+            // Grab trailing nearby text as snippet
+            let afterStart = m.range.location + m.range.length
+            let afterLen = min(700, max(0, ns.length - afterStart))
+            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
+            hits.append(SearchHit(title: title, url: href, snippet: String(tail.prefix(200))))
+            if hits.count >= maxResults { break }
+        }
+        return hits
+    }
+
+    private func searchGoogle(query: String, maxResults: Int) async throws -> [SearchHit] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://www.google.com/search?q=\(encoded)&hl=zh-CN&gbv=1&num=\(maxResults + 4)") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let html = String(data: data, encoding: .utf8) ?? ""
+
+        let linkRegex = try? NSRegularExpression(pattern: #"<a[^>]*href="/url\?q=(https?[^"&]+)[^"]*"[^>]*>([\s\S]*?)</a>"#, options: [.caseInsensitive])
+        let ns = html as NSString
+        let matches = linkRegex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
+        var hits: [SearchHit] = []
+        var seen = Set<String>()
+        for m in matches {
+            let rawHref = ns.substring(with: m.range(at: 1))
+            let decodedHref = rawHref.removingPercentEncoding ?? rawHref
+            if decodedHref.contains("google.com/") || seen.contains(decodedHref) { continue }
+            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
+            if title.count < 3 { continue }
+            seen.insert(decodedHref)
+            let afterStart = m.range.location + m.range.length
+            let afterLen = min(600, max(0, ns.length - afterStart))
+            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
+            hits.append(SearchHit(title: title, url: decodedHref, snippet: String(tail.prefix(200))))
+            if hits.count >= maxResults { break }
+        }
+        return hits
+    }
+
+    private func searchDuckDuckGo(query: String, maxResults: Int) async throws -> [SearchHit] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let html = String(data: data, encoding: .utf8) ?? ""
+        let pattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
+        let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        let ns = html as NSString
+        let matches = regex?.matches(in: html, range: NSRange(location: 0, length: ns.length)) ?? []
+        var hits: [SearchHit] = []
+        for m in matches.prefix(maxResults) {
+            let link = ns.substring(with: m.range(at: 1))
+            let title = Self.stripHTMLTags(ns.substring(with: m.range(at: 2)))
+            let afterStart = m.range.location + m.range.length
+            let afterLen = min(600, max(0, ns.length - afterStart))
+            let tail = afterLen > 0 ? Self.stripHTMLTags(ns.substring(with: NSRange(location: afterStart, length: afterLen))) : ""
+            hits.append(SearchHit(title: title, url: link, snippet: String(tail.prefix(200))))
+        }
+        return hits
     }
 
     // MARK: - Image Generation
@@ -836,6 +995,27 @@ final class ToolEngine {
         return String(format: "%.1fMB", Double(bytes) / (1024.0 * 1024.0))
     }
 
+    static func extractReadableText(_ html: String) -> String {
+        var s = html
+        // Remove noisy chrome blocks before text extraction so navigation menus don't consume the token budget
+        for tag in ["script", "style", "noscript", "svg", "nav", "header", "footer", "aside"] {
+            if let r = try? NSRegularExpression(pattern: "<\(tag)[^>]*>[\\s\\S]*?</\(tag)>", options: [.caseInsensitive]) {
+                s = r.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: "\n")
+            }
+        }
+        if let br = try? NSRegularExpression(pattern: "</?(?:p|div|li|br|tr|h[1-6]|section|article)[^>]*>", options: [.caseInsensitive]) {
+            s = br.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: "\n")
+        }
+        if let r = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
+            s = r.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: " ")
+        }
+        s = decodeHTMLEntities(s)
+        let lines = s.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
     static func stripHTMLTags(_ html: String) -> String {
         var s = html
         for tag in ["script", "style", "noscript"] {
@@ -846,14 +1026,20 @@ final class ToolEngine {
         if let r = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
             s = r.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: " ")
         }
-        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
+        s = decodeHTMLEntities(s)
         if let r = try? NSRegularExpression(pattern: "\\s{2,}", options: []) {
             s = r.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: " ")
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ input: String) -> String {
+        input.replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
     }
 }

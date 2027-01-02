@@ -75,7 +75,7 @@ final class ContextCompressor {
                     copy.content = "[已折叠旧工具输出: \(msg.toolName ?? "tool") · 原 \(len) 字] \(preview)..."
                     foldedCount += 1
                 }
-            } else if msg.role == "tool" && msg.content.count > opt.toolOutputMaxChars {
+            } else if msg.role == "tool" && opt.toolOutputMaxChars > 0 && msg.content.count > opt.toolOutputMaxChars {
                 copy.content = ToolEngine.truncateOutput(msg.content, maxChars: opt.toolOutputMaxChars)
             }
             // Never pass previous thinking blocks back into prompt

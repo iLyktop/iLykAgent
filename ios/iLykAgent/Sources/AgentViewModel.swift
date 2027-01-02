@@ -313,37 +313,11 @@ final class AgentViewModel: ObservableObject {
         pendingAttachments.removeAll { $0.id == id }
     }
 
-    // MARK: - Send & Agent Loop (Unified Cloud + Local GGUF)
+    // MARK: - Send, Edit & Resend, Regenerate (Unified Cloud + Local GGUF)
     func sendMessage() {
         let text = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !pendingAttachments.isEmpty else { return }
         guard !isRunning else { return }
-
-        guard let sel = config.selectedModel else {
-            errorMessage = "请先选择云端模型或导入本地 GGUF 模型。"
-            activeSheet = .models
-            return
-        }
-
-        var cloudProvider: ProviderItem? = nil
-        var localModelFile: LocalModelFile? = nil
-
-        if sel.isLocalGGUF {
-            refreshLocalModels()
-            guard let found = localModels.first(where: { $0.fileName == sel.model }) else {
-                errorMessage = "未找到本地模型 \(sel.model)，请在「本地 GGUF」重新导入或选择。"
-                activeSheet = .localModels
-                return
-            }
-            localModelFile = found
-        } else {
-            guard let p = config.providers.first(where: { $0.id == sel.providerId }) else {
-                errorMessage = "当前模型所属服务商不存在，请重新选择。"
-                activeSheet = .models
-                return
-            }
-            cloudProvider = p
-        }
 
         if activeConversationId == nil || activeConversationIndex == nil {
             createNewConversation()
@@ -365,6 +339,86 @@ final class AgentViewModel: ObservableObject {
         }
         saveConversations()
 
+        runAgentLoop(convId: convId, isFirstMsg: isFirstMsg, firstUserText: text)
+    }
+
+    func editAndResendMessage(messageId: String, newText: String) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isRunning { stopGeneration() }
+        guard let convId = activeConversationId,
+              let convIdx = conversations.firstIndex(where: { $0.id == convId }),
+              let msgIdx = conversations[convIdx].messages.firstIndex(where: { $0.id == messageId }) else { return }
+
+        // Keep up to and including the edited user message, truncate everything after it
+        conversations[convIdx].messages[msgIdx].content = trimmed
+        conversations[convIdx].messages[msgIdx].timestamp = Date().timeIntervalSince1970 * 1000
+        conversations[convIdx].messages = Array(conversations[convIdx].messages[...msgIdx])
+        if conversations[convIdx].compressedUpToCount > msgIdx {
+            conversations[convIdx].compressedSummary = ""
+            conversations[convIdx].compressedUpToCount = 0
+        }
+        conversations[convIdx].updatedAt = Date().timeIntervalSince1970 * 1000
+        if msgIdx == 0 {
+            conversations[convIdx].title = String(trimmed.prefix(18))
+        }
+        saveConversations()
+
+        runAgentLoop(convId: convId, isFirstMsg: msgIdx == 0, firstUserText: trimmed)
+    }
+
+    func regenerateFromAssistantMessage(messageId: String) {
+        if isRunning { stopGeneration() }
+        guard let convId = activeConversationId,
+              let convIdx = conversations.firstIndex(where: { $0.id == convId }),
+              let msgIdx = conversations[convIdx].messages.firstIndex(where: { $0.id == messageId }) else { return }
+
+        // Walk back to the preceding user message so multi-step tool chains regenerate cleanly
+        var keepEnd = msgIdx - 1
+        while keepEnd >= 0 && conversations[convIdx].messages[keepEnd].role != "user" {
+            keepEnd -= 1
+        }
+        guard keepEnd >= 0 else { return }
+        conversations[convIdx].messages = Array(conversations[convIdx].messages[...keepEnd])
+        if conversations[convIdx].compressedUpToCount > keepEnd {
+            conversations[convIdx].compressedSummary = ""
+            conversations[convIdx].compressedUpToCount = 0
+        }
+        conversations[convIdx].updatedAt = Date().timeIntervalSince1970 * 1000
+        saveConversations()
+
+        let userText = conversations[convIdx].messages[keepEnd].content
+        runAgentLoop(convId: convId, isFirstMsg: false, firstUserText: userText)
+    }
+
+    private func runAgentLoop(convId: String, isFirstMsg: Bool, firstUserText: String) {
+        guard let sel = config.selectedModel else {
+            errorMessage = "请先选择云端模型或导入本地 GGUF 模型。"
+            activeSheet = .models
+            return
+        }
+
+        var cloudProvider: ProviderItem? = nil
+        var localModelFile: LocalModelFile? = nil
+
+        if sel.isLocalGGUF {
+            refreshLocalModels()
+            guard let found = localModels.first(where: { $0.fileName == sel.model }) else {
+                errorMessage = "未找到本地模型 \(sel.model)，请在「本地 GGUF」重新扫描或选择。"
+                activeSheet = .localModels
+                return
+            }
+            localModelFile = found
+        } else {
+            guard let p = config.providers.first(where: { $0.id == sel.providerId }) else {
+                errorMessage = "当前模型所属服务商不存在，请重新选择。"
+                activeSheet = .models
+                return
+            }
+            cloudProvider = p
+        }
+
+        errorMessage = nil
         isRunning = true
         applyIdleTimer()
 
@@ -382,9 +436,9 @@ final class AgentViewModel: ObservableObject {
                 }
             }
 
-            if isFirstMsg && !text.isEmpty, let provider = cloudProvider {
+            if isFirstMsg && !firstUserText.isEmpty, let provider = cloudProvider {
                 Task { [weak self] in
-                    let title = await ApiClient.shared.generateTitle(provider: provider, model: sel.model, userPrompt: text)
+                    let title = await ApiClient.shared.generateTitle(provider: provider, model: sel.model, userPrompt: firstUserText)
                     await MainActor.run {
                         if let i = self?.conversations.firstIndex(where: { $0.id == convId }) {
                             self?.conversations[i].title = title
@@ -405,7 +459,6 @@ final class AgentViewModel: ObservableObject {
                 guard let idx = self?.conversations.firstIndex(where: { $0.id == convId }),
                       let convSnapshot = self?.conversations[idx] else { break }
 
-                // Step A: Prepare & compress context before calling LLM
                 let effLocalCtx = isLocal
                     ? (localModelFile.map { LocalLLMEngine.shared.effectiveConfig(for: $0, userConfig: currentConfig.localLLM).contextLength } ?? currentConfig.localLLM.contextLength)
                     : currentConfig.localLLM.contextLength
@@ -418,7 +471,6 @@ final class AgentViewModel: ObservableObject {
                     opt: currentConfig.contextOpt
                 )
 
-                // If hybrid summary compression triggered, summarize older turns and persist
                 if prepared.needsLLMSummary && !prepared.messagesToSummarize.isEmpty {
                     self?.statusBanner = "上下文接近上限，正在压缩前情摘要..."
                     let summary = await self?.generateCompressedSummary(
@@ -458,6 +510,38 @@ final class AgentViewModel: ObservableObject {
                     ? (step == 1 ? "本地 Metal 引擎推理中..." : "本地第 \(step) 步推理中...")
                     : (step == 1 ? "正在思考..." : "第 \(step) 步执行中...")
 
+                var thinkingStart: Date? = nil
+                var thinkingLockedSec: Double? = nil
+
+                let updateLiveThinking: @MainActor (String, String, Double?) -> Void = { [weak self] rawText, rawThinking, tps in
+                    guard let self = self,
+                          let ci = self.conversations.firstIndex(where: { $0.id == convId }),
+                          let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
+                    let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
+                    self.conversations[ci].messages[mi].content = parsed.content
+                    self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+
+                    if !parsed.thinking.isEmpty {
+                        if thinkingStart == nil { thinkingStart = Date() }
+                        if parsed.isThinkingOpen || parsed.content.isEmpty {
+                            let sec = Date().timeIntervalSince(thinkingStart ?? Date())
+                            self.conversations[ci].messages[mi].thinkingDurationSec = sec
+                            if let tps = tps {
+                                self.statusBanner = String(format: "思考中 %.1fs · %.1f tok/s", sec, tps)
+                            } else {
+                                self.statusBanner = String(format: "思考中 %.1fs...", sec)
+                            }
+                            return
+                        } else if thinkingLockedSec == nil, let start = thinkingStart {
+                            thinkingLockedSec = Date().timeIntervalSince(start)
+                            self.conversations[ci].messages[mi].thinkingDurationSec = thinkingLockedSec
+                        }
+                    }
+                    if let tps = tps {
+                        self.statusBanner = String(format: "本地 Metal 生成中 · %.1f tok/s", tps)
+                    }
+                }
+
                 do {
                     let result: StreamResult
                     if let modelFile = localModelFile {
@@ -467,15 +551,10 @@ final class AgentViewModel: ObservableObject {
                             systemPrompt: finalSystemPrompt,
                             enableTools: currentConfig.enableTools,
                             localToolMode: currentConfig.contextOpt.localToolMode,
+                            thinkingLevel: currentConfig.thinkingLevel,
                             userConfig: currentConfig.localLLM
-                        ) { [weak self] rawText, rawThinking, tps in
-                            guard let self = self,
-                                  let ci = self.conversations.firstIndex(where: { $0.id == convId }),
-                                  let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
-                            let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
-                            self.conversations[ci].messages[mi].content = parsed.content
-                            self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
-                            self.statusBanner = String(format: "本地 Metal 生成中 · %.1f tok/s", tps)
+                        ) { rawText, rawThinking, tps in
+                            updateLiveThinking(rawText, rawThinking, tps)
                         }
                     } else if let provider = cloudProvider {
                         result = try await ApiClient.shared.streamCompletion(
@@ -485,13 +564,8 @@ final class AgentViewModel: ObservableObject {
                             systemPrompt: finalSystemPrompt,
                             enableTools: currentConfig.enableTools,
                             thinkingLevel: currentConfig.thinkingLevel
-                        ) { [weak self] rawText, rawThinking in
-                            guard let self = self,
-                                  let ci = self.conversations.firstIndex(where: { $0.id == convId }),
-                                  let mi = self.conversations[ci].messages.firstIndex(where: { $0.id == assistantId }) else { return }
-                            let parsed = Self.extractThinkTags(rawText, existingThinking: rawThinking)
-                            self.conversations[ci].messages[mi].content = parsed.content
-                            self.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+                        ) { rawText, rawThinking in
+                            updateLiveThinking(rawText, rawThinking, nil)
                         }
                     } else {
                         break
@@ -503,6 +577,12 @@ final class AgentViewModel: ObservableObject {
                     let parsed = Self.extractThinkTags(result.text, existingThinking: result.thinking)
                     self?.conversations[ci].messages[mi].content = parsed.content
                     self?.conversations[ci].messages[mi].thinking = parsed.thinking.isEmpty ? nil : parsed.thinking
+                    if !parsed.thinking.isEmpty {
+                        let finalSec = thinkingLockedSec ?? (thinkingStart.map { Date().timeIntervalSince($0) })
+                        if let s = finalSec {
+                            self?.conversations[ci].messages[mi].thinkingDurationSec = max(0.1, s)
+                        }
+                    }
                     self?.conversations[ci].messages[mi].toolCalls = result.toolCalls.map {
                         ToolCallRecord(id: $0.id, name: $0.name, argumentsJson: $0.argumentsJson, isRunning: true)
                     }
@@ -597,6 +677,7 @@ final class AgentViewModel: ObservableObject {
                     systemPrompt: "你是高效的上下文压缩助手，只输出简明要点摘要。",
                     enableTools: false,
                     localToolMode: "off",
+                    thinkingLevel: "off",
                     userConfig: fastCfg,
                     onDelta: { _, _, _ in }
                 ) {
@@ -646,7 +727,7 @@ final class AgentViewModel: ObservableObject {
         if isLocal {
             parts.append("""
             你是 iLykAgent（iOS 本地 Metal 引擎版）。当前项目目录: \(projectId)。
-            回答直接简洁；需要读写文件、运行 JS/SQL 或查网页时再调用工具，否则直接作答。
+            查询实时资讯、产品参数或未知网址时，优先调用 web_search（支持必应/百度/谷歌），拿到准确链接后再按需用 fetch_url 抓取详情；需要读写文件或跑 JS/SQL 时调用对应工具，否则直接作答。
             """)
         } else {
             parts.append("""
@@ -657,7 +738,7 @@ final class AgentViewModel: ObservableObject {
             - 内置 JavaScriptCore 引擎（run_js，支持 readFile/writeFile/listFiles/console.log）
             - 内置 SQLite3 数据库（run_sql）
             - 内置 WKWebView 浏览器（browser_*，遇到登录/验证码可提示用户点击右上角浏览器按钮手动接管）
-            - 网络抓取与搜索（fetch_url / web_search）
+            - 多引擎网络搜索与网页抓取（web_search 支持必应/百度/谷歌/DuckDuckGo，fetch_url 支持 offset 分段抓取）
             - AI 绘图（generate_image，直接输出 Markdown 图片语法 ![alt](url)）
             - 跨对话长期记忆（remember / recall）与任务计划（create_plan）
             - 若用户配置了远程 Linux 桥接，也可调用 run_command 执行 Shell 命令。
@@ -675,30 +756,47 @@ final class AgentViewModel: ObservableObject {
         return parts.joined(separator: "\n\n")
     }
 
-    private static func extractThinkTags(_ raw: String, existingThinking: String) -> (content: String, thinking: String) {
+    private static func extractThinkTags(_ raw: String, existingThinking: String) -> (content: String, thinking: String, isThinkingOpen: Bool) {
         var thinkParts: [String] = []
         let trimmedExisting = existingThinking.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedExisting.isEmpty { thinkParts.append(trimmedExisting) }
 
         var content = raw
-        if let regex = try? NSRegularExpression(pattern: "<think(ing)?>([\\s\\S]*?)</think(ing)?>", options: [.caseInsensitive]) {
-            let ns = content as NSString
-            let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
-            for m in matches {
-                if m.numberOfRanges > 2 {
-                    let body = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !body.isEmpty { thinkParts.append(body) }
+        var isOpen = false
+
+        // Support <think>...</think>, <thinking>...</thinking>, <thought>...</thought>, and Gemma 4 <|channel>thought\n...<channel|>
+        let closedPatterns = [
+            #"<think(?:ing)?>([\s\S]*?)</think(?:ing)?>"#,
+            #"<thought>([\s\S]*?)</thought>"#,
+            #"<\|channel>thought\s*([\s\S]*?)<channel\|>"#
+        ]
+        for pat in closedPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                let ns = content as NSString
+                let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
+                for m in matches {
+                    if m.numberOfRanges > 1 {
+                        let body = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !body.isEmpty { thinkParts.append(body) }
+                    }
+                }
+                if !matches.isEmpty {
+                    content = regex.stringByReplacingMatches(in: content, range: NSRange(location: 0, length: ns.length), withTemplate: "")
                 }
             }
-            content = regex.stringByReplacingMatches(in: content, range: NSRange(location: 0, length: ns.length), withTemplate: "")
         }
 
-        if let openRange = content.range(of: "<think>", options: .caseInsensitive) {
-            let tail = String(content[openRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty { thinkParts.append(tail) }
-            content = String(content[..<openRange.lowerBound])
+        // Handle streaming unclosed tags
+        for openMarker in ["<|channel>thought", "<think>", "<thinking>", "<thought>"] {
+            if let openRange = content.range(of: openMarker, options: .caseInsensitive) {
+                let tail = String(content[openRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { thinkParts.append(tail) }
+                content = String(content[..<openRange.lowerBound])
+                isOpen = true
+                break
+            }
         }
 
-        return (content.trimmingCharacters(in: .whitespacesAndNewlines), thinkParts.joined(separator: "\n\n"))
+        return (content.trimmingCharacters(in: .whitespacesAndNewlines), thinkParts.joined(separator: "\n\n"), isOpen)
     }
 }

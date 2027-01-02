@@ -36,6 +36,7 @@ final class ApiClient {
                 messages: messages,
                 systemPrompt: systemPrompt,
                 enableTools: enableTools,
+                thinkingLevel: thinkingLevel,
                 onDelta: onDelta
             )
         }
@@ -48,6 +49,7 @@ final class ApiClient {
         messages: [ChatMessage],
         systemPrompt: String,
         enableTools: Bool,
+        thinkingLevel: String,
         onDelta: @escaping @MainActor (String, String) -> Void
     ) async throws -> StreamResult {
         let base = provider.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -137,6 +139,11 @@ final class ApiClient {
         ]
         if enableTools {
             body["tools"] = ToolEngine.openAIToolsPayload()
+        }
+        let lowerModel = model.lowercased()
+        let isReasoningModel = ["o1", "o3", "o4", "gpt-5", "reasoner", "r1", "qwen3", "gemini-2.5", "gemini-3"].contains { lowerModel.contains($0) }
+        if isReasoningModel && thinkingLevel != "off" {
+            body["reasoning_effort"] = thinkingLevel
         }
 
         var req = URLRequest(url: url, timeoutInterval: 180)

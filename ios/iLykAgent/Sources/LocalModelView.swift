@@ -639,9 +639,34 @@ struct LocalModelView: View {
         }
     }
 
-    // MARK: - Section 4: Context Compression Knobs (All Editable)
+    // MARK: - Section 4: Context Compression, Search & Fetch Knobs (All Editable)
     private var contextCompressionSection: some View {
         Section {
+            Picker("深度思考 (Thinking) 开关与等级", selection: $vm.config.thinkingLevel) {
+                Text("关闭 (Off)").tag("off")
+                Text("低 (Low)").tag("low")
+                Text("中 (Medium)").tag("medium")
+                Text("高 (High)").tag("high")
+            }
+
+            Picker("默认搜索引擎", selection: $vm.config.contextOpt.searchEngine) {
+                Text("必应 Bing（国内直连推荐）").tag("bing")
+                Text("百度 Baidu（国内直连）").tag("baidu")
+                Text("谷歌 Google（需代理）").tag("google")
+                Text("DuckDuckGo").tag("duckduckgo")
+                Text("自动回退（必应→百度→DDG）").tag("auto")
+            }
+
+            Picker("网页抓取最大字符 (fetch_url)", selection: $vm.config.contextOpt.fetchMaxChars) {
+                Text("1500 字（极省）").tag(1500)
+                Text("3000 字").tag(3000)
+                Text("6000 字（推荐）").tag(6000)
+                Text("12000 字").tag(12000)
+                Text("24000 字（16K 上下文）").tag(24000)
+                Text("50000 字").tag(50000)
+                Text("不限制（整页正文）").tag(0)
+            }
+
             Toggle("启用多轮上下文自动压缩", isOn: $vm.config.contextOpt.autoCompress)
 
             Picker("压缩策略", selection: $vm.config.contextOpt.strategy) {
@@ -650,20 +675,22 @@ struct LocalModelView: View {
             }
 
             Picker("本地模型工具集模式", selection: $vm.config.contextOpt.localToolMode) {
-                Text("精简核心 7 工具（省 75% Prompt）").tag("compact")
+                Text("精简核心 8 工具（含搜索/抓取/JS/SQL）").tag("compact")
                 Text("全量 22 工具（需大上下文）").tag("full")
                 Text("关闭工具（纯离线聊天）").tag("off")
             }
 
             Toggle("自动折叠历史旧工具长输出", isOn: $vm.config.contextOpt.foldOldToolOutputs)
 
-            Picker("单次工具输出最大保留字符", selection: $vm.config.contextOpt.toolOutputMaxChars) {
+            Picker("单次工具传入模型上限", selection: $vm.config.contextOpt.toolOutputMaxChars) {
                 Text("600 字（极省）").tag(600)
-                Text("1200 字（6GB 推荐）").tag(1200)
-                Text("1800 字（均衡）").tag(1800)
-                Text("3200 字").tag(3200)
-                Text("6000 字").tag(6000)
-                Text("12000 字（几乎不截断）").tag(12000)
+                Text("1200 字").tag(1200)
+                Text("2400 字（均衡推荐）").tag(2400)
+                Text("4800 字").tag(4800)
+                Text("8000 字").tag(8000)
+                Text("16000 字").tag(16000)
+                Text("24000 字").tag(24000)
+                Text("不限制").tag(0)
             }
 
             Stepper("保留最近完整消息条数: \(vm.config.contextOpt.keepRecentMessages)", value: $vm.config.contextOpt.keepRecentMessages, in: 2...16)
@@ -690,9 +717,9 @@ struct LocalModelView: View {
                 }
             }
         } header: {
-            Text("上下文压缩与防爆窗优化（本地 & 云端通用）")
+            Text("搜索、网页抓取与上下文压缩（全部可调）")
         } footer: {
-            Text("开启「自动折叠历史旧工具长输出」后，超过最近窗口的旧 read_file / 网页抓取结果会自动折成 1 行摘要，多轮调用工具也不会很快撑爆上下文。")
+            Text("说明：「网页抓取最大字符」控制 fetch_url 从网页抓回多少正文；「单次工具传入模型上限」控制实际喂给大模型的最大字符数。开启 16K 上下文时可将这两项调高。")
         }
     }
 

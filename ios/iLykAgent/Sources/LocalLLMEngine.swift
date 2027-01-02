@@ -124,7 +124,7 @@ final class LocalLLMEngine: ObservableObject {
                 batchSize: 128,
                 threads: cpuCount,
                 localToolMode: "compact",
-                toolOutputMaxChars: 900,
+                toolOutputMaxChars: 1200,
                 riskLevel: "high_risk",
                 reason: String(format: "模型约 %.0fMB，当前安全上限约 %.0fMB，剩余余量极小。建议换 1.5B~3B Q4_K_M，或降低 GPU 层数 + 开启 Q4_0 KV 缓存。", modelMB, effectiveCeilingMB)
             )
@@ -139,7 +139,7 @@ final class LocalLLMEngine: ObservableObject {
                 localToolMode: "compact",
                 toolOutputMaxChars: 1200,
                 riskLevel: "tight",
-                reason: String(format: "检测到 %.1fGB 设备（可用余量约 %.0fMB）。已自动启用 Q4_0 KV 量化 + FlashAttention + 精简 7 工具集，确保多轮调用不闪退。", snap.totalGB, headroomMB)
+                reason: String(format: "检测到 %.1fGB 设备（可用余量约 %.0fMB）。已自动启用 Q4_0 KV 量化 + FlashAttention + 精简 8 工具集（含搜索），确保多轮调用不闪退。", snap.totalGB, headroomMB)
             )
         } else if headroomMB < 1400 {
             return SmartMemoryRecommendation(
@@ -150,7 +150,7 @@ final class LocalLLMEngine: ObservableObject {
                 batchSize: 256,
                 threads: cpuCount,
                 localToolMode: "compact",
-                toolOutputMaxChars: 1800,
+                toolOutputMaxChars: 2400,
                 riskLevel: "safe",
                 reason: String(format: "内存宽裕（余量约 %.0fMB）。已启用全层 Metal GPU 加速 + Q8_0 KV 缓存 + 4096 上下文。", headroomMB)
             )
@@ -163,7 +163,7 @@ final class LocalLLMEngine: ObservableObject {
                 batchSize: 512,
                 threads: cpuCount,
                 localToolMode: "compact",
-                toolOutputMaxChars: 2400,
+                toolOutputMaxChars: 4800,
                 riskLevel: "safe",
                 reason: String(format: "内存非常充裕（余量约 %.0fMB）。已分配 8192 上下文 + 全层 Metal GPU 加速 + Q8_0 KV 缓存。", headroomMB)
             )
@@ -313,6 +313,7 @@ final class LocalLLMEngine: ObservableObject {
         systemPrompt: String,
         enableTools: Bool,
         localToolMode: String,
+        thinkingLevel: String = "medium",
         userConfig: LocalLLMConfig,
         onDelta: @escaping @MainActor (String, String, Double) -> Void
     ) async throws -> StreamResult {
@@ -324,12 +325,21 @@ final class LocalLLMEngine: ObservableObject {
         let box = self.workerBox
         box.isCancelled = false
         let eff = effectiveConfig(for: modelFile, userConfig: userConfig)
-        let fullSystem: String
-        if enableTools && localToolMode != "off" {
-            fullSystem = systemPrompt + "\n\n" + ToolEngine.localToolsPrompt(mode: localToolMode)
-        } else {
-            fullSystem = systemPrompt
+        var sysParts: [String] = [systemPrompt]
+        switch thinkingLevel {
+        case "off":
+            sysParts.append("/no_think\n请直接给出最终回答，不要输出冗长的思考过程。")
+        case "low":
+            sysParts.append("思考深度：低。简短思考后尽快作答。")
+        case "high":
+            sysParts.append("思考深度：高。请在回答或调用工具前进行充分、严谨的分步推理。")
+        default:
+            break
         }
+        if enableTools && localToolMode != "off" {
+            sysParts.append(ToolEngine.localToolsPrompt(mode: localToolMode))
+        }
+        let fullSystem = sysParts.joined(separator: "\n\n")
 
         let chatPairs = Self.buildChatPairs(systemPrompt: fullSystem, messages: messages)
         let maxPredict = max(64, eff.maxPredictTokens)
@@ -570,11 +580,11 @@ final class LocalLLMEngine: ObservableObject {
 
     private static func tokenToData(vocab: OpaquePointer, token: llama_token) -> Data {
         var buf = [CChar](repeating: 0, count: 64)
-        let n = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, false)
+        let n = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, true)
         if n < 0 {
             let needed = Int(-n) + 4
             var big = [CChar](repeating: 0, count: needed)
-            let n2 = llama_token_to_piece(vocab, token, &big, Int32(needed), 0, false)
+            let n2 = llama_token_to_piece(vocab, token, &big, Int32(needed), 0, true)
             if n2 > 0 {
                 return Data(bytes: big, count: Int(n2))
             }
@@ -584,13 +594,17 @@ final class LocalLLMEngine: ObservableObject {
     }
 
     private static func stripToolCallTagsForDisplay(_ raw: String) -> String {
-        if let idx = raw.range(of: "<tool_call>", options: .caseInsensitive) {
-            return String(raw[..<idx.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = raw
+        if let idx = s.range(of: "<tool_call>", options: .caseInsensitive) {
+            s = String(s[..<idx.lowerBound])
         }
-        return raw
+        for stop in ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|turn>", "<turn|>", "</s>", "<eos>"] {
+            s = s.replacingOccurrences(of: stop, with: "")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Parses `<tool_call>{...}</tool_call>` or fenced ```tool_call blocks emitted by Qwen/Hermes/Llama models.
+    /// Parses `<tool_call>{...}</tool_call>` or fenced ```tool_call blocks emitted by Qwen/Hermes/Llama/Gemma models.
     private static func parseLocalToolCalls(from raw: String) -> (cleanText: String, calls: [RawToolCall]) {
         var calls: [RawToolCall] = []
         var clean = raw
@@ -617,8 +631,7 @@ final class LocalLLMEngine: ObservableObject {
             }
         }
 
-        // Remove trailing ChatML stop markers if model leaked them
-        for stop in ["<|im_end|>", "<|eot_id|>", "</s>"] {
+        for stop in ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|turn>", "<turn|>", "</s>", "<eos>"] {
             clean = clean.replacingOccurrences(of: stop, with: "")
         }
 

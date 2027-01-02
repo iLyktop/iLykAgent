@@ -208,20 +208,38 @@ struct MoreSettingsView: View {
                     }
                 }
 
-                Section("上下文压缩与防爆窗设置") {
+                Section("搜索、网页抓取与上下文压缩") {
+                    Picker("默认搜索引擎", selection: $vm.config.contextOpt.searchEngine) {
+                        Text("必应 Bing（国内直连）").tag("bing")
+                        Text("百度 Baidu（国内直连）").tag("baidu")
+                        Text("谷歌 Google（需代理）").tag("google")
+                        Text("DuckDuckGo").tag("duckduckgo")
+                        Text("自动回退").tag("auto")
+                    }
+                    Picker("网页抓取最大字符 (fetch_url)", selection: $vm.config.contextOpt.fetchMaxChars) {
+                        Text("1500 字").tag(1500)
+                        Text("3000 字").tag(3000)
+                        Text("6000 字（推荐）").tag(6000)
+                        Text("12000 字").tag(12000)
+                        Text("24000 字").tag(24000)
+                        Text("50000 字").tag(50000)
+                        Text("不限制").tag(0)
+                    }
                     Toggle("多轮自动压缩上下文", isOn: $vm.config.contextOpt.autoCompress)
                     Toggle("自动折叠历史旧工具输出", isOn: $vm.config.contextOpt.foldOldToolOutputs)
                     Picker("压缩策略", selection: $vm.config.contextOpt.strategy) {
                         Text("智能折叠 + 滚动摘要").tag("hybrid_summary")
                         Text("极速规则裁剪（零推理）").tag("prune_tools")
                     }
-                    Picker("单次工具输出上限", selection: $vm.config.contextOpt.toolOutputMaxChars) {
+                    Picker("单次工具传入模型上限", selection: $vm.config.contextOpt.toolOutputMaxChars) {
                         Text("600 字").tag(600)
                         Text("1200 字").tag(1200)
-                        Text("1800 字").tag(1800)
-                        Text("3200 字").tag(3200)
-                        Text("6000 字").tag(6000)
-                        Text("12000 字").tag(12000)
+                        Text("2400 字（推荐）").tag(2400)
+                        Text("4800 字").tag(4800)
+                        Text("8000 字").tag(8000)
+                        Text("16000 字").tag(16000)
+                        Text("24000 字").tag(24000)
+                        Text("不限制").tag(0)
                     }
                     Picker("云端上下文预算", selection: $vm.config.contextOpt.cloudContextBudget) {
                         Text("16K tokens").tag(16000)
@@ -264,7 +282,7 @@ struct MoreSettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("iOS v1.1.3 (SwiftUI + llama.cpp Metal)")
+                        Text("iOS v1.2.0 (SwiftUI + llama.cpp Metal)")
                             .foregroundColor(palette.textMuted)
                     }
                     Button {

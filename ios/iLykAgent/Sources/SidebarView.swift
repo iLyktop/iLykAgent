@@ -21,7 +21,7 @@ struct SidebarView: View {
                     Text("iLykAgent")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(palette.textPrimary)
-                    Text("iOS Studio v1.1 · @iLyktop")
+                    Text("iOS Studio v1.2 · @iLyktop")
                         .font(.system(size: 11))
                         .foregroundColor(palette.textMuted)
                 }

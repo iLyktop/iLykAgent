@@ -8,6 +8,8 @@ struct ChatView: View {
 
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
+    @State private var editingMessage: ChatMessage? = nil
+    @State private var editDraft: String = ""
     @FocusState private var isInputFocused: Bool
 
     private func closeKeyboard() {
@@ -83,6 +85,40 @@ struct ChatView: View {
             if case .success(let urls) = result {
                 for url in urls { vm.addFileAttachment(url: url) }
             }
+        }
+        .sheet(item: $editingMessage) { msg in
+            NavigationStack {
+                VStack(spacing: 12) {
+                    Text("编辑后会清除该消息之后的回复，并用新内容重新发送：")
+                        .font(.caption)
+                        .foregroundColor(palette.textMuted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    TextEditor(text: $editDraft)
+                        .font(.system(size: 15))
+                        .padding(8)
+                        .background(palette.surfaceVariant)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .padding()
+                .navigationTitle("编辑并重发消息")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") { editingMessage = nil }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("保存重发") {
+                            let id = msg.id
+                            let txt = editDraft
+                            editingMessage = nil
+                            vm.editAndResendMessage(messageId: id, newText: txt)
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -224,8 +260,20 @@ struct ChatView: View {
                         planCard(steps: conv.planSteps)
                     }
                     ForEach(conv.messages.filter { $0.role != "tool" }) { msg in
-                        MessageRowView(message: msg)
-                            .id(msg.id)
+                        MessageRowView(
+                            message: msg,
+                            isBusy: vm.isRunning,
+                            onEdit: {
+                                closeKeyboard()
+                                editDraft = msg.content
+                                editingMessage = msg
+                            },
+                            onRegenerate: {
+                                closeKeyboard()
+                                vm.regenerateFromAssistantMessage(messageId: msg.id)
+                            }
+                        )
+                        .id(msg.id)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -355,8 +403,89 @@ struct ChatView: View {
         }
     }
 
+    private var thinkingShortLabel: String {
+        switch vm.config.thinkingLevel {
+        case "off": return "思考: 关"
+        case "low": return "思考: 低"
+        case "high": return "思考: 高"
+        default: return "思考: 中"
+        }
+    }
+
+    private var searchShortLabel: String {
+        switch vm.config.contextOpt.searchEngine {
+        case "baidu": return "搜索: 百度"
+        case "google": return "搜索: 谷歌"
+        case "duckduckgo": return "搜索: DDG"
+        case "auto": return "搜索: 自动"
+        default: return "搜索: 必应"
+        }
+    }
+
     private var inputBar: some View {
         VStack(spacing: 6) {
+            // Compact 1-tap quick controls: Thinking level, Search engine, Tools switch
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Menu {
+                        Button("关闭思考 (Off)") { vm.config.thinkingLevel = "off"; vm.saveConfig() }
+                        Button("低深度思考 (Low)") { vm.config.thinkingLevel = "low"; vm.saveConfig() }
+                        Button("中深度思考 (Medium)") { vm.config.thinkingLevel = "medium"; vm.saveConfig() }
+                        Button("高深度思考 (High)") { vm.config.thinkingLevel = "high"; vm.saveConfig() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "brain.head.profile")
+                                .font(.system(size: 10.5))
+                            Text(thinkingShortLabel)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(vm.config.thinkingLevel == "off" ? palette.surfaceVariant : palette.accentSoft)
+                        .foregroundColor(vm.config.thinkingLevel == "off" ? palette.textMuted : palette.accent)
+                        .clipShape(Capsule())
+                    }
+
+                    Menu {
+                        Button("必应 Bing（国内直连推荐）") { vm.config.contextOpt.searchEngine = "bing"; vm.saveConfig() }
+                        Button("百度 Baidu（国内直连）") { vm.config.contextOpt.searchEngine = "baidu"; vm.saveConfig() }
+                        Button("谷歌 Google（需代理）") { vm.config.contextOpt.searchEngine = "google"; vm.saveConfig() }
+                        Button("DuckDuckGo") { vm.config.contextOpt.searchEngine = "duckduckgo"; vm.saveConfig() }
+                        Button("自动回退（必应→百度→DDG）") { vm.config.contextOpt.searchEngine = "auto"; vm.saveConfig() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10.5))
+                            Text(searchShortLabel)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceVariant)
+                        .foregroundColor(palette.textSecondary)
+                        .clipShape(Capsule())
+                    }
+
+                    Button {
+                        vm.config.enableTools.toggle()
+                        vm.saveConfig()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .font(.system(size: 10.5))
+                            Text(vm.config.enableTools ? "工具: 开" : "工具: 关")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(vm.config.enableTools ? palette.okSoft : palette.surfaceVariant)
+                        .foregroundColor(vm.config.enableTools ? palette.ok : palette.textMuted)
+                        .clipShape(Capsule())
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+
             if !vm.pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -442,7 +571,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
         }
-        .padding(.top, 8)
+        .padding(.top, 7)
         .background(palette.surface)
         .overlay(Divider().background(palette.border), alignment: .top)
     }
@@ -450,36 +579,62 @@ struct ChatView: View {
 
 struct MessageRowView: View {
     let message: ChatMessage
+    let isBusy: Bool
+    let onEdit: () -> Void
+    let onRegenerate: () -> Void
     @State private var showThinking = false
+    @State private var copied = false
     @Environment(\.ilykPalette) private var palette
 
     var body: some View {
         if message.role == "user" {
-            HStack {
-                Spacer(minLength: 42)
-                VStack(alignment: .trailing, spacing: 6) {
-                    if !message.attachments.isEmpty {
-                        ForEach(message.attachments) { att in
-                            if att.kind == "image", let url = att.dataUrl {
-                                ChatImageView(alt: att.name, urlString: url)
-                            } else {
-                                Label(att.name, systemImage: "doc.text")
-                                    .font(.caption)
-                                    .foregroundColor(palette.textSecondary)
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack {
+                    Spacer(minLength: 42)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !message.attachments.isEmpty {
+                            ForEach(message.attachments) { att in
+                                if att.kind == "image", let url = att.dataUrl {
+                                    ChatImageView(alt: att.name, urlString: url)
+                                } else {
+                                    Label(att.name, systemImage: "doc.text")
+                                        .font(.caption)
+                                        .foregroundColor(palette.textSecondary)
+                                }
                             }
                         }
+                        if !message.content.isEmpty {
+                            Text(message.content)
+                                .font(.system(size: 15))
+                                .foregroundColor(palette.textPrimary)
+                                .textSelection(.enabled)
+                        }
                     }
-                    if !message.content.isEmpty {
-                        Text(message.content)
-                            .font(.system(size: 15))
-                            .foregroundColor(palette.textPrimary)
-                            .textSelection(.enabled)
-                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(palette.userBubble)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
-                .background(palette.userBubble)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                HStack(spacing: 12) {
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = message.content
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                    } label: {
+                        Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.textMuted)
+                    }
+                    Button(action: onEdit) {
+                        Label("编辑重发", systemImage: "pencil")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.textMuted)
+                    }
+                    .disabled(isBusy)
+                }
+                .padding(.trailing, 4)
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -495,9 +650,15 @@ struct MessageRowView: View {
                             Image(systemName: "brain.head.profile")
                                 .font(.system(size: 12))
                                 .foregroundColor(palette.accent)
-                            Text("思考过程 (\(think.count) 字)")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(palette.textSecondary)
+                            if let sec = message.thinkingDurationSec, sec > 0 {
+                                Text(String(format: "已思考 %.1f 秒 · %d 字", sec, think.count))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(palette.textSecondary)
+                            } else {
+                                Text("思考过程 (\(think.count) 字)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(palette.textSecondary)
+                            }
                         }
                     }
                     .padding(10)
@@ -513,6 +674,29 @@ struct MessageRowView: View {
                     ForEach(message.toolCalls) { tc in
                         ToolCallCardView(record: tc)
                     }
+                }
+
+                if !isBusy && (!message.content.isEmpty || !message.toolCalls.isEmpty) {
+                    HStack(spacing: 14) {
+                        if !message.content.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = message.content
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                            } label: {
+                                Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(palette.textMuted)
+                            }
+                        }
+                        Button(action: onRegenerate) {
+                            Label("重新生成", systemImage: "arrow.clockwise")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.textMuted)
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 2)
                 }
             }
             .padding(12)
@@ -541,11 +725,11 @@ struct ToolCallCardView: View {
                     .textSelection(.enabled)
 
                 if let res = record.result {
-                    Text("输出:")
+                    Text("输出（共 \(res.count) 字）:")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(palette.textMuted)
                         .padding(.top, 2)
-                    Text(res.count > 2000 ? String(res.prefix(2000)) + "\n...(已截断)" : res)
+                    Text(res.count > 8000 ? String(res.prefix(8000)) + "\n...(界面预览已截断，完整内容共 \(res.count) 字)" : res)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(record.isError ? palette.danger : palette.textPrimary)
                         .textSelection(.enabled)
